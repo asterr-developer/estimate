@@ -1,3 +1,5 @@
+@import "./actions.css";
+
 :root {
     font: 15px/1.5 system-ui, sans-serif;
     background: #eef2ed;
@@ -83,16 +85,6 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .categories { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .75rem; }
 .categories button { padding-inline: .65rem; background: var(--surface); border-color: var(--line); }
 
-.primary, .secondary {
-    border-radius: .4rem;
-    min-height: 44px;
-    padding: .45rem .65rem;
-    font-weight: 680;
-}
-.primary { border: 1px solid var(--green); background: var(--green); color: white; }
-.secondary { border: 1px solid #c9d8d0; color: var(--green); background: #f7faf7; }
-.primary:hover:not(:disabled) { background: #194c3e; }
-.secondary:hover:not(:disabled) { background: var(--tint); }
 
 .service-bottom, .cart-row, .section-title, .total { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .service-bottom > span, .cart-row > div:first-child, .section-title h1 { margin-inline-end: auto; min-width: 0; }

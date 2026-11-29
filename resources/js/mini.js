@@ -38,6 +38,21 @@ createApp({
         })));
         const total = computed(() => positions.value.reduce((sum, line) => sum + line.total, 0));
 
+        function submitKey(payload) {
+            const serialized = JSON.stringify(payload);
+            try {
+                const saved = JSON.parse(sessionStorage.getItem('mini:pending-submit') || 'null');
+                if (saved?.payload === serialized) return saved.key;
+                const key = crypto.randomUUID();
+                sessionStorage.setItem('mini:pending-submit', JSON.stringify({ key, payload: serialized }));
+                return key;
+            } catch { return crypto.randomUUID(); }
+        }
+        function clearSubmitKey(key) {
+            try {
+                if (JSON.parse(sessionStorage.getItem('mini:pending-submit') || 'null')?.key === key) sessionStorage.removeItem('mini:pending-submit');
+            } catch {}
+        }
         async function refresh() {
             const snapshot = await api();
             catalog.value = snapshot.catalog;
@@ -76,7 +91,10 @@ createApp({
         }
         function submitOrder() {
             return act(async () => {
-                const result = await api('/requests', { items: positions.value.map(({ id, quantity }) => ({ id, quantity })), comment: orderNote.value });
+                const payload = { items: positions.value.map(({ id, quantity }) => ({ id, quantity })), comment: orderNote.value };
+                const key = submitKey(payload);
+                const result = await api('/requests', { ...payload, idempotency_key: key });
+                clearSubmitKey(key);
                 cart.value = {};
                 orderNote.value = '';
                 selected.value = result.id;
@@ -87,10 +105,14 @@ createApp({
         }
         function submitQuestion() {
             return act(async () => {
-                const result = await api('/requests', { comment: question.value });
+                const payload = { comment: question.value };
+                const key = submitKey(payload);
+                const result = await api('/requests', { ...payload, idempotency_key: key });
+                clearSubmitKey(key);
                 question.value = '';
                 selected.value = result.id;
                 await refresh();
+
             });
         }
         function sendReply() {

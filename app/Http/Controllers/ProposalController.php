@@ -28,11 +28,13 @@ class ProposalController extends Controller
         $receipts = DB::table('proposal_receipts as r')->join('proposals as p', 'p.id', '=', 'r.proposal_id')
             ->where('p.owner', $owner)->whereNull('r.voided_at')->select('r.proposal_id', 'r.payment_index')
             ->selectRaw('sum(r.amount) as paid')->groupBy('r.proposal_id', 'r.payment_index')->get()->groupBy('proposal_id');
-        $rows = DB::table('proposals')->where('owner', $owner)->orderByDesc('id')->get()->map(function ($row) use ($receipts) {
+        $rows = DB::table('proposals')->where('owner', $owner)->orderByDesc('id')->get();
+        $costs = $this->costsFor($rows->pluck('id'));
+        $rows = $rows->map(function ($row) use ($receipts, $costs) {
             $data = $this->serialize($row);
             return $data + ['archived_at' => $row->archived_at, 'payment_summary' => $this->paymentSummary(
                 $data['snapshot'], $receipts->get($row->id, collect())->pluck('paid', 'payment_index')->all()
-            )];
+            ), 'margin' => $this->margin($costs->get($row->id, collect()), $data['snapshot'])];
         });
 
         return response()->json($rows)->header('Cache-Control', 'private, no-store');
@@ -81,7 +83,8 @@ class ProposalController extends Controller
             ->whereNull('voided_at')->select('proposal_id', 'payment_index')
             ->selectRaw('sum(amount) as paid')->groupBy('proposal_id', 'payment_index')->get()->groupBy('proposal_id');
 
-        $items = $page->getCollection()->map(function ($row) use ($paid) {
+        $costs = $this->costsFor($page->getCollection()->pluck('id'));
+        $items = $page->getCollection()->map(function ($row) use ($paid, $costs) {
             $item = $this->serialize($row);
             $summary = $this->paymentSummary($item['snapshot'], $paid->get($row->id, collect())->pluck('paid', 'payment_index')->all());
 
@@ -89,6 +92,7 @@ class ProposalController extends Controller
                 'archived_at' => $row->archived_at,
                 'snapshot' => array_intersect_key($item['snapshot'], array_flip(['title', 'client', 'total'])),
                 'payment_summary' => ['paid' => $summary['paid'], 'remaining' => $summary['remaining']],
+                'margin' => $this->margin($costs->get($row->id, collect()), $item['snapshot']),
             ];
         });
 
@@ -105,14 +109,78 @@ class ProposalController extends Controller
 
         return response()->json([
             'item' => $this->serialize($row),
+            'internal_costs' => DB::table('proposal_costs')->where('proposal_id', $row->id)->get()
+                ->mapWithKeys(fn ($cost) => [$cost->line_index => intdiv($cost->unit_cost_cents, 100).'.'.str_pad((string) ($cost->unit_cost_cents % 100), 2, '0', STR_PAD_LEFT)]),
             'previous' => $previous ? $this->serialize($previous) : null,
             'children' => $children,
         ])->header('Cache-Control', 'private, no-store');
     }
 
+    public function projectCard(Request $request, string $token)
+    {
+        $current = $this->owned($request, $token);
+        $related = DB::table('proposals')->where('owner', $current->owner);
+        if ($current->crm_deal_key) {
+            $related->where('crm_deal_key', $current->crm_deal_key);
+        } else {
+            $seen = collect([$current->id]);
+            $root = $current;
+            while ($root->revision_of && !$seen->contains($root->revision_of)) {
+                $root = DB::table('proposals')->where('owner', $current->owner)->find($root->revision_of);
+                if (!$root) break;
+                $seen->push($root->id);
+            }
+            do {
+                $children = DB::table('proposals')->where('owner', $current->owner)
+                    ->whereIn('revision_of', $seen)->pluck('id')->diff($seen);
+                $seen = $seen->merge($children)->unique()->values();
+            } while ($children->isNotEmpty());
+            $related->where(function ($query) use ($seen) {
+                $query->whereIn('id', $seen)->orWhereIn('revision_of', $seen);
+            });
+        }
+        $versions = $related->orderBy('id')->get();
+        $ids = $versions->pluck('id');
+        $userId = $request->user()?->id ?? 0;
+        $drafts = DB::table('workspace_records')->where('user_id', $userId)->where('kind', 'drafts')
+            ->when($current->crm_deal_key, fn ($query) => $query->where('crm_deal_key', $current->crm_deal_key),
+                fn ($query) => $query->whereIn('id', $versions->pluck('source_draft_id')->filter()->unique()))->get(['id']);
+        $threads = DB::table('mini_requests')->where('user_id', $userId)->where(function ($query) use ($ids, $drafts, $versions) {
+            $query->whereIn('proposal_id', $ids)
+                ->orWhereIn('id', $versions->pluck('source_mini_request_id')->filter()->unique());
+            if ($drafts->isNotEmpty()) $query->orWhereIn('draft_id', $drafts->pluck('id'));
+        })->orderBy('created_at')->get();
+        $messages = DB::table('mini_messages')->whereIn('mini_request_id', $threads->pluck('id'))
+            ->orderBy('id')->get()->groupBy('mini_request_id');
+        $receipts = DB::table('proposal_receipts')->whereIntegerInRaw('proposal_id', $ids)->whereNull('voided_at')
+            ->orderBy('paid_on')->orderBy('id')->get(['id', 'proposal_id', 'payment_index', 'amount', 'paid_on', 'reference'])->groupBy('proposal_id');
+        $costs = $this->costsFor($ids);
+        $items = $versions->map(function ($row) use ($receipts, $costs) {
+            $item = $this->serialize($row);
+            $entries = $receipts->get($row->id, collect());
+            $item['receipts'] = $entries->values();
+            $item['payment_summary'] = $this->paymentSummary($item['snapshot'],
+                $entries->groupBy('payment_index')->map(fn ($rows) => $rows->sum('amount'))->all());
+            $item['margin'] = $this->margin($costs->get($row->id, collect()), $item['snapshot']);
+            $item['documents'] = ['pdf' => '/api/proposals/'.$row->share_token.'/pdf',
+                'xlsx' => '/api/proposals/'.$row->share_token.'/xlsx'];
+            return $item;
+        });
+        $threads = $threads->map(fn ($row) => [
+            'id' => $row->id, 'customer' => $row->customer, 'subject' => $row->subject,
+            'created_at' => $row->created_at, 'messages' => $messages->get($row->id, collect())->values(),
+        ]);
+        $latest = $items->last();
+
+        return response()->json([
+            'project' => ['deal_key' => $current->crm_deal_key, 'client' => $this->serialize($current)['snapshot']['client']],
+            'versions' => $items, 'stages' => $latest['snapshot']['stages'] ?? [], 'threads' => $threads,
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
     public function store(Request $request)
     {
-        [$data, $owner, $revisionOf, $clientRecordId] = $this->validatedProposal($request);
+        [$data, $owner, $revisionOf, $clientRecordId, $costs] = $this->validatedProposal($request);
         $draftId = $request->validate(['draft_id' => 'nullable|integer|min:1'])['draft_id'] ?? null;
         $draft = $draftId === null ? null : DB::table('workspace_records')->where('kind', 'drafts')
             ->where('user_id', $request->user()?->id ?? 0)->find($draftId);
@@ -121,15 +189,25 @@ class ProposalController extends Controller
             ->where('id', $revisionOf)->value('crm_deal_key');
         abort_if($previousKey !== null && $draft?->crm_deal_key !== null && $previousKey !== $draft->crm_deal_key, 422);
 
-        $id = DB::table('proposals')->insertGetId([
-            'owner' => $owner,
-            'crm_deal_key' => $previousKey ?? $draft?->crm_deal_key,
-            'revision_of' => $revisionOf,
-            'client_record_id' => $clientRecordId,
-            'share_token' => bin2hex(random_bytes(32)),
-            'snapshot' => json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-            'created_at' => now(),
-        ]);
+        $id = DB::transaction(function () use ($owner, $previousKey, $draft, $revisionOf, $clientRecordId, $data, $costs) {
+            $thread = $draft ? DB::table('mini_requests')->where('user_id', $draft->user_id)
+                ->where('draft_id', $draft->id)->orderBy('id')->value('id') : null;
+            $id = DB::table('proposals')->insertGetId([
+                'owner' => $owner,
+                'crm_deal_key' => $previousKey ?? $draft?->crm_deal_key,
+                'revision_of' => $revisionOf,
+                'source_draft_id' => $draft?->id,
+                'source_mini_request_id' => $thread,
+                'client_record_id' => $clientRecordId,
+                'share_token' => bin2hex(random_bytes(32)),
+                'snapshot' => json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                'created_at' => now(),
+            ]);
+            foreach ($costs as $index => $cost) {
+                DB::table('proposal_costs')->insert(['proposal_id' => $id, 'line_index' => $index, 'unit_cost_cents' => $cost]);
+            }
+            return $id;
+        }, 3);
 
         return response()->json($this->serialize(DB::table('proposals')->find($id)), 201);
     }
@@ -161,6 +239,7 @@ class ProposalController extends Controller
             'notes' => 'nullable|string|max:1500',
             'basis' => 'nullable|string|max:180',
             'price_type' => 'nullable|in:fixed,approximate',
+            'change_type' => 'nullable|in:original,revision,additional_work',
             'valid_until' => 'nullable|date_format:Y-m-d|after_or_equal:'.today('Europe/Moscow')->toDateString(),
             'discount' => 'required|integer|between:0,100',
             'revision_of' => 'nullable|integer|min:1',
@@ -179,12 +258,13 @@ class ProposalController extends Controller
             'stages.*.name' => 'required|string|max:100',
             'stages.*.due_on' => 'nullable|date_format:Y-m-d',
             'lines' => 'required|array|list|min:1|max:30',
-            'lines.*' => 'required|array:name,quantity,price,unit,stage',
+            'lines.*' => 'required|array:name,quantity,price,unit,stage,cost',
             'lines.*.name' => 'required|string|max:120',
             'lines.*.stage' => 'nullable|alpha_dash:ascii|max:40',
             'lines.*.unit' => 'nullable|string|max:16',
             'lines.*.quantity' => 'required|integer|between:1,999',
             'lines.*.price' => ['required', Money::priceRule()],
+            'lines.*.cost' => ['nullable', Money::priceRule()],
         ]);
         $owner = $this->owner($request);
         $revisionOf = $data['revision_of'] ?? null;
@@ -194,10 +274,18 @@ class ProposalController extends Controller
             ->where('user_id', $request->user()->id)->where('kind', 'clients')->where('id', $clientRecordId)->exists())) {
             throw ValidationException::withMessages(['client_record_id' => 'Выберите заказчика из вашего справочника.']);
         }
-        if ($revisionOf !== null && !DB::table('proposals')->where('owner', $owner)->where('id', $revisionOf)->exists()) {
+        $previous = $revisionOf === null ? null : DB::table('proposals')->where('owner', $owner)->find($revisionOf);
+        if ($revisionOf !== null && !$previous) {
             throw ValidationException::withMessages(['revision_of' => 'Исходная смета отсутствует в вашей истории.']);
         }
+        if (($data['change_type'] ?? null) === 'additional_work' && (!$previous?->accepted_at || $previous->withdrawn_at)) {
+            throw ValidationException::withMessages(['revision_of' => 'Допработы можно оформить только к согласованной смете.']);
+        }
         $data['price_type'] ??= 'fixed';
+        $data['change_type'] = $revisionOf === null ? 'original' : (($data['change_type'] ?? null) === 'additional_work' ? 'additional_work' : 'revision');
+        if (!$request->user() && collect($data['lines'])->contains(fn ($line) => isset($line['cost']))) {
+            throw ValidationException::withMessages(['lines' => 'Войдите в кабинет, чтобы сохранять себестоимость.']);
+        }
         $data['stages'] ??= [];
         $stageTotals = [];
         foreach ($data['stages'] as $index => $stage) {
@@ -210,7 +298,10 @@ class ProposalController extends Controller
         }
 
         $total = 0;
+        $costs = [];
         foreach ($data['lines'] as $index => &$line) {
+            if (isset($line['cost']) && $line['cost'] !== '') $costs[$index] = Money::cents($line['cost']);
+            unset($line['cost']);
             $line['quantity'] = (int) $line['quantity'];
             $line['price_cents'] = Money::cents($line['price']);
             $line['price'] = $line['price_cents'] % 100 === 0
@@ -262,7 +353,7 @@ class ProposalController extends Controller
         $data['advance'] = Money::ratio($data['total'], $data['advance_percent']);
         $data['balance'] = $data['total'] - $data['advance'];
 
-        return [$data, $owner, $revisionOf, $clientRecordId];
+        return [$data, $owner, $revisionOf, $clientRecordId, $costs];
     }
 
     public function show(string $token)
@@ -414,6 +505,27 @@ class ProposalController extends Controller
         unset($payment);
         return ['paid' => array_sum(array_column($schedule, 'paid')), 'remaining' => array_sum(array_column($schedule, 'remaining')),
             'schedule' => $schedule];
+    }
+
+    private function costsFor(\Illuminate\Support\Collection $ids): \Illuminate\Support\Collection
+    {
+        return DB::table('proposal_costs')->whereIntegerInRaw('proposal_id', $ids)
+            ->get(['proposal_id', 'line_index', 'unit_cost_cents'])->groupBy('proposal_id');
+    }
+
+    private function margin(\Illuminate\Support\Collection $costs, array $snapshot): ?array
+    {
+        $lines = $snapshot['lines'] ?? [];
+        if ($lines === [] || $costs->count() !== count($lines)) {
+            return null;
+        }
+
+        $cost = $costs->sum(fn ($row) => (int) $row->unit_cost_cents * (int) ($lines[$row->line_index]['quantity'] ?? 0));
+        $revenue = (int) ($snapshot['vat_base'] ?? $snapshot['total'] ?? 0);
+        $profit = $revenue - $cost;
+
+        return ['revenue' => $revenue, 'cost' => $cost, 'profit' => $profit,
+            'percent' => $revenue > 0 ? round($profit * 100 / $revenue, 2) : null];
     }
 
     private function owned(Request $request, string $token, bool $lock = false): object

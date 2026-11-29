@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Jobs\NotifyMiniClient;
 use App\Models\User;
 use App\Support\MiniAppIdentity;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -26,10 +27,18 @@ class MiniAppController extends Controller
         $visitor = $identity->get($request);
         $owner = $this->owner();
         $data = $request->validate([
+            'idempotency_key' => 'nullable|uuid',
             'items' => 'nullable|array|list|max:30', 'items.*' => 'required|array:id,quantity',
             'items.*.id' => 'required|string|max:40|distinct', 'items.*.quantity' => 'required|integer|between:1,999',
             'comment' => 'nullable|string|max:1500',
         ]);
+        $comment = $data['comment'] ?? null;
+        $idempotencyKey = $data['idempotency_key'] ?? null;
+        $fingerprint = hash('sha256', json_encode(['items' => $data['items'] ?? [], 'comment' => $comment], JSON_THROW_ON_ERROR));
+        if ($idempotencyKey !== null && ($existing = $this->existingRequest($owner, $visitor['key'], $idempotencyKey, $fingerprint))) {
+            return response()->json(['id' => $existing], 201);
+        }
+
         $catalog = collect($this->catalog($owner))->keyBy('id');
         $lines = [];
         foreach ($data['items'] ?? [] as $index => $item) {
@@ -39,40 +48,59 @@ class MiniAppController extends Controller
             }
             $lines[] = ['name' => $service['name'], 'unit' => $service['unit'], 'price' => $service['price'], 'quantity' => (int) $item['quantity']];
         }
-        $comment = $data['comment'] ?? null;
         if (!$lines && !$comment) {
             throw ValidationException::withMessages(['comment' => 'Выберите услуги или напишите вопрос.']);
         }
 
-        $id = DB::transaction(function () use ($owner, $visitor, $lines, $comment) {
-            $subject = $lines ? 'Подбор услуг' : 'Вопрос в поддержку';
-            $draft = null;
-            if ($lines) {
-                $profile = DB::table('workspace_records')->where('user_id', $owner)->where('kind', 'contractors')
-                    ->latest('updated_at')->orderByDesc('id')->value('payload');
-                $profile = json_decode($profile ?? '{}', true);
-                $draft = DB::table('workspace_records')->insertGetId([
-                    'user_id' => $owner, 'kind' => 'drafts', 'updated_at' => now(),
-                    'payload' => $this->json([
-                        'title' => $subject.' · '.$visitor['name'], 'sender' => $profile['name'] ?? '',
-                        'sender_details' => $profile['details'] ?? '', 'sender_contact' => $profile['contact'] ?? '',
-                        'client' => $visitor['name'], 'discount' => 0, 'lines' => $lines, 'notes' => '',
-                    ]),
-                ]);
-            }
-            $id = DB::table('mini_requests')->insertGetId([
-                'user_id' => $owner, 'visitor' => $visitor['key'], 'customer' => $visitor['name'],
-                'draft_id' => $draft, 'subject' => $subject, 'items' => $this->json($lines),
-                'created_at' => now(), 'updated_at' => now(),
-            ]);
-            if ($comment) {
-                $this->message($id, $comment, false);
-            }
+        try {
+            $id = DB::transaction(function () use ($owner, $visitor, $lines, $comment, $idempotencyKey, $fingerprint) {
 
-            return $id;
-        });
+                $subject = $lines ? 'Подбор услуг' : 'Вопрос в поддержку';
+                $draft = null;
+                if ($lines) {
+                    $profile = DB::table('workspace_records')->where('user_id', $owner)->where('kind', 'contractors')
+                        ->latest('updated_at')->orderByDesc('id')->value('payload');
+                    $profile = json_decode($profile ?? '{}', true);
+                    $draft = DB::table('workspace_records')->insertGetId([
+                        'user_id' => $owner, 'kind' => 'drafts', 'updated_at' => now(),
+                        'payload' => $this->json([
+                            'title' => $subject.' · '.$visitor['name'], 'sender' => $profile['name'] ?? '',
+                            'sender_details' => $profile['details'] ?? '', 'sender_contact' => $profile['contact'] ?? '',
+                            'client' => $visitor['name'], 'discount' => 0, 'lines' => $lines, 'notes' => '',
+                        ]),
+                    ]);
+                }
+                $id = DB::table('mini_requests')->insertGetId([
+                    'user_id' => $owner, 'visitor' => $visitor['key'], 'customer' => $visitor['name'],
+                    'draft_id' => $draft, 'subject' => $subject, 'items' => $this->json($lines),
+                    'idempotency_key' => $idempotencyKey, 'request_fingerprint' => $fingerprint,
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
+                if ($comment) {
+                    $this->message($id, $comment, false);
+                }
+
+                return $id;
+            }, 3);
+        } catch (UniqueConstraintViolationException $error) {
+            $id = $idempotencyKey === null ? null : $this->existingRequest($owner, $visitor['key'], $idempotencyKey, $fingerprint);
+            if ($id === null) {
+                throw $error;
+            }
+        }
 
         return response()->json(['id' => $id], 201);
+    }
+
+    private function existingRequest(int $owner, string $visitor, string $key, string $fingerprint): ?int
+    {
+        $row = DB::table('mini_requests')->where('user_id', $owner)->where('visitor', $visitor)
+            ->where('idempotency_key', $key)->first(['id', 'request_fingerprint']);
+        if ($row && !hash_equals((string) $row->request_fingerprint, $fingerprint)) {
+            throw ValidationException::withMessages(['idempotency_key' => 'Ключ отправки уже использован для другого обращения.']);
+        }
+
+        return $row ? (int) $row->id : null;
     }
 
     public function followUp(Request $request, MiniAppIdentity $identity, int $thread): array

@@ -38,6 +38,11 @@ final class ProposalWorkbook
             ['НДС, руб.', isset($data['vat_amount']) ? $data['vat_amount'] / 100 : ''],
             ['Итого, руб.', $data['total'] / 100],
             ['Условия', $data['notes'] ?? ''],
+            ['Тип предложения', match ($data['change_type'] ?? null) {
+                'additional_work' => 'Дополнительные работы',
+                'revision' => 'Редакция сметы',
+                default => 'Исходная смета',
+            }],
         ], [29, 76]);
         foreach (['B12:B13', 'B16:B18'] as $range) {
             $summary->getStyle($range)->getNumberFormat()->setFormatCode('#,##0.00');

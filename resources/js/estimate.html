@@ -75,11 +75,11 @@
                     </div>
                 </section>
                 <section class="panel">
-                    <div class="section-title">
+                    <div class="section-title positions-title">
                         <h2>Позиции</h2>
                         <div class="editor-actions">
-                            <button type="button" class="secondary" @click="error = ''; importResult = null; importDialog.showModal()">Импорт CSV</button>
-                            <button type="button" class="secondary" :disabled="draft.lines.length >= 30" @click="addLine()">+ Позиция</button>
+                            <button type="button" class="secondary" @click="error = ''; importResult = null; importDialog.showModal()"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/></svg>Импорт CSV</button>
+                            <button type="button" class="secondary add-action" :disabled="draft.lines.length >= 30" @click="addLine()"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Позиция</button>
                         </div>
                     </div>
                     <div v-for="(row, index) in draft.lines" :key="row.id" class="line">
@@ -87,7 +87,8 @@
                         <label>Ед.<input v-model.trim="row.unit" maxlength="16" placeholder="усл."></label>
                         <label>Кол-во<input v-model.number="row.quantity" type="number" min="1" max="999" required></label>
                         <label>Цена, ₽<input v-model.trim="row.price" inputmode="decimal" maxlength="16" placeholder="18 000,44" required></label>
-                        <button type="button" class="secondary remove" :aria-label="'Удалить позицию ' + (index + 1)" :disabled="draft.lines.length === 1" @click="draft.lines.splice(index, 1)">×</button>
+                        <button type="button" class="secondary remove danger-action" :aria-label="'Удалить позицию ' + (index + 1)" :disabled="draft.lines.length === 1" @click="draft.lines.splice(index, 1)">×</button>
+                        <label v-if="user" class="line-cost">Себестоимость, ₽<input v-model.trim="row.cost" inputmode="decimal" maxlength="16" placeholder="0,00"></label>
                         <label v-if="draft.stages.length" class="line-stage">Этап<select v-model="row.stage"><option :value="null">Без этапа</option><option v-for="stage in draft.stages" :key="stage.key" :value="stage.key">{{ stage.name || 'Без названия' }}</option></select></label>
                     </div>
                     <label v-if="catalog.length" class="catalog">Из каталога
@@ -146,11 +147,13 @@
                         <h3>График платежей</h3><button type="button" class="secondary" :disabled="draft.payments.length >= 12" @click="addPayment">Добавить платёж</button>
                     </div>
                     <p v-if="draft.payments.length" class="payment-share" :class="{ complete: preview.share === 100 }" aria-live="polite">Распределено {{ preview.share }} из 100%</p>
+                    <p v-if="user && preview.costKnown" class="payment-share" aria-live="polite">Маржа: {{ formatMoney(preview.profit) }} ({{ preview.marginPercent }}%)</p>
+                    <p v-if="user && preview.costKnown && preview.profit < 0" class="error" role="alert">Скидка и затраты превышают выручку: проверьте маржу.</p>
                     <div v-for="(payment, index) in draft.payments" :key="payment.id" class="payment-row">
                         <label>Условие<input v-model.trim="payment.label" required maxlength="120" placeholder="После сдачи дизайна"></label>
                         <label>Доля, %<input v-model.number="payment.percent" type="number" min="1" max="100" required></label>
                         <label>Оплатить по<input v-model="payment.due_on" type="date"></label>
-                        <button type="button" class="secondary" :aria-label="'Удалить платёж ' + (index + 1)" @click="draft.payments.splice(index, 1)">×</button>
+                        <button type="button" class="secondary danger-action" :aria-label="'Удалить платёж ' + (index + 1)" @click="draft.payments.splice(index, 1)">×</button>
                     </div>
                 </section>
             </form>
@@ -217,6 +220,7 @@
                 <div v-for="item in clientProposals" :key="item.id" class="record-row">
                     <router-link :to="'/p/' + item.token">{{ proposalNumber(item.id) }} · {{ item.snapshot.title }}</router-link>
                     <strong>{{ formatMoney(item.snapshot.total) }}</strong><span class="badge" :data-status="item.status">{{ statusNames[item.status] }}</span>
+                <small v-if="user && item.margin">Маржа {{ formatMoney(item.margin.profit) }} ({{ item.margin.percent === null ? '—' : item.margin.percent + '%' }})</small>
                 </div>
                 <h3>Черновики</h3>
                 <p v-if="!clientDrafts.length">Связанных черновиков пока нет.</p>
@@ -229,7 +233,7 @@
                 <p v-if="!records.templates.length">Сохраните типовую смету как шаблон из редактора.</p>
                 <article v-for="item in records.templates" :key="item.id" class="record-row">
                     <div><strong>{{ item.data.template_name }}</strong><small>Позиций: {{ item.data.lines.length }}</small></div>
-                    <div class="editor-actions"><button type="button" class="secondary" :disabled="pending" @click="useTemplate(item)">Применить</button><button type="button" class="secondary" :disabled="pending" @click="removeRecord('templates', item)">Удалить</button></div>
+                    <div class="editor-actions"><button type="button" class="secondary" :disabled="pending" @click="useTemplate(item)">Применить</button><button type="button" class="secondary danger-action" :disabled="pending" @click="removeRecord('templates', item)">Удалить</button></div>
                 </article>
             </section>
             <section class="panel">
@@ -237,7 +241,7 @@
                 <p v-if="!records.drafts.length">Сохранённых черновиков пока нет. <router-link to="/">Открыть редактор</router-link></p>
                 <article v-for="item in records.drafts" :key="item.id" class="record-row">
                     <span>{{ item.data.title || 'Без названия' }}</span>
-                    <div class="editor-actions"><button type="button" class="secondary" :disabled="pending" @click="openDraft(item)">Открыть</button><button type="button" class="secondary" :disabled="pending" @click="removeRecord('drafts', item)">Удалить</button></div>
+                    <div class="editor-actions"><button type="button" class="secondary" :disabled="pending" @click="openDraft(item)">Открыть</button><button type="button" class="secondary danger-action" :disabled="pending" @click="removeRecord('drafts', item)">Удалить</button></div>
                 </article>
             </section>
             <section v-for="(heading, kind) in { clients: 'Заказчики', services: 'Услуги', contractors: 'Профили подрядчика' }" :key="kind" class="panel">
@@ -260,7 +264,7 @@
                 <p v-if="!records[kind].length && !editing[kind]">Справочник пока пуст.</p>
                 <article v-for="item in records[kind]" :key="item.id" class="record-row">
                     <div><strong>{{ item.data.name }}</strong><small>{{ kind === 'services' ? formatMoney(unitPrice(item.data)) + ' / ' + item.data.unit : item.data.details }}</small><small v-if="kind === 'contractors' && item.data.contact">{{ item.data.contact }}</small></div>
-                    <div class="editor-actions"><button v-if="kind === 'clients'" type="button" class="secondary" @click="openClientCard(item)">Карточка</button><button type="button" class="secondary" :disabled="pending" @click="editing[kind] = { ...item.data, id: item.id, version: item.version }">Изменить</button><button type="button" class="secondary" :disabled="pending" @click="removeRecord(kind, item)">Удалить</button></div>
+                    <div class="editor-actions"><button v-if="kind === 'clients'" type="button" class="secondary" @click="openClientCard(item)">Карточка</button><button type="button" class="secondary" :disabled="pending" @click="editing[kind] = { ...item.data, id: item.id, version: item.version }">Изменить</button><button type="button" class="secondary danger-action" :disabled="pending" @click="removeRecord(kind, item)">Удалить</button></div>
                 </article>
             </section>
         </div>
@@ -269,6 +273,8 @@
         <header class="heading"><div><h1>{{ archiveView ? 'Архив' : 'Предложения' }}</h1><p>{{ user ? 'Выпущенные документы вашего кабинета.' : 'Документы, созданные в этой сессии.' }}</p></div>
             <button type="button" class="secondary" @click="archiveView = !archiveView; statusFilter = 'all'; query = ''">{{ archiveView ? 'К предложениям' : 'Открыть архив' }}</button>
         </header>
+
+
         <div class="panel history" :aria-busy="loading">
             <div class="status-filters" role="group" aria-label="Статус предложения">
                 <button type="button" class="secondary" :aria-pressed="statusFilter === 'all'" @click="statusFilter = 'all'">Все</button>
@@ -280,15 +286,43 @@
             <article v-for="item in proposalList.items" :key="item.id" class="history-row">
                 <div><router-link :to="'/p/' + item.token">{{ item.snapshot.title }}</router-link><small>{{ proposalNumber(item.id) }} · {{ item.snapshot.client }}<template v-if="item.revision_of"> · Версия {{ proposalNumber(item.revision_of) }}</template></small></div>
                 <strong>{{ formatMoney(item.snapshot.total) }}<small v-if="item.payment_summary?.paid">Оплачено {{ formatMoney(item.payment_summary.paid) }}</small><small>Остаток {{ formatMoney(item.payment_summary.remaining) }}</small></strong>
+                <small v-if="user && item.margin">Маржа {{ formatMoney(item.margin.profit) }} ({{ item.margin.percent === null ? '—' : item.margin.percent + '%' }})</small>
                 <span class="badge" :data-status="item.status">{{ statusNames[item.status] }}</span>
                 <div class="history-actions">
                     <a :href="pdfUrl(item)">PDF</a>
                     <a :href="xlsxUrl(item)">Excel</a>
                     <button type="button" class="secondary" :disabled="pending" @click="openReceipts(item)">Оплаты</button>
                     <button type="button" class="secondary" :disabled="pending" @click="duplicate(item)">Новая версия</button>
+                    <button v-if="item.status === 'accepted'" type="button" class="secondary" :disabled="pending" @click="duplicate(item, 'additional_work')">Допработы</button>
                     <button v-if="!item.archived_at && ['pending', 'changes'].includes(item.status)" type="button" class="secondary" :disabled="pending" @click="withdraw(item)">Отозвать</button>
                     <button type="button" class="secondary" :disabled="pending" @click="toggleArchive(item)">{{ item.archived_at ? 'Восстановить' : 'В архив' }}</button>
                 </div>
+                <details class="version-details" @toggle="$event.target.open && loadProjectCard(item)">
+                    <summary>Карточка проекта: версии, этапы, оплаты и переписка</summary>
+                    <template v-if="projectCards[item.id]">
+                        <h3>Версии сметы</h3>
+                        <ol class="event-list"><li v-for="version in projectCards[item.id].versions" :key="version.id">
+                            <router-link :to="'/p/' + version.token">{{ proposalNumber(version.id) }} · {{ version.snapshot.title }}</router-link>
+                            <span v-if="version.snapshot.change_type === 'additional_work'" class="badge">Допработы</span>
+                            <span class="badge" :data-status="version.status">{{ statusNames[version.status] }}</span>
+                            <strong>{{ formatMoney(version.snapshot.total) }}</strong>
+                            <a :href="version.documents.pdf">PDF</a> <a :href="version.documents.xlsx">Excel</a>
+                            <p>Получено {{ formatMoney(version.payment_summary.paid) }}, остаток {{ formatMoney(version.payment_summary.remaining) }}</p>
+                            <p v-if="user && version.margin">Себестоимость {{ formatMoney(version.margin.cost) }}, прибыль {{ formatMoney(version.margin.profit) }} ({{ version.margin.percent === null ? '—' : version.margin.percent + '%' }})</p>
+                            <ul v-if="version.payment_summary.schedule.length"><li v-for="payment in version.payment_summary.schedule" :key="payment.label">
+                                {{ payment.label }}: {{ formatMoney(payment.amount) }}, оплачено {{ formatMoney(payment.paid) }}<span v-if="payment.due_on"> · до {{ payment.due_on }}</span><span v-if="payment.overdue"> — просрочено</span>
+                            </li></ul>
+                            <ul v-if="version.receipts.length" aria-label="Поступления">
+                                <li v-for="receipt in version.receipts" :key="receipt.id">{{ receipt.paid_on }} · {{ formatMoney(receipt.amount) }}<span v-if="receipt.reference"> · {{ receipt.reference }}</span></li>
+                            </ul>
+                        </li></ol>
+                        <h3>Этапы работ</h3><ul><li v-for="stage in projectCards[item.id].stages" :key="stage.key">{{ stage.name }}<span v-if="stage.due_on"> · до {{ stage.due_on }}</span></li></ul>
+                        <h3>Переписка</h3><p v-if="!projectCards[item.id].threads.length">Сообщений пока нет.</p>
+                        <section v-for="thread in projectCards[item.id].threads" :key="thread.id"><strong>{{ thread.subject }} · {{ thread.customer }}</strong>
+                            <ol class="event-list"><li v-for="message in thread.messages" :key="message.id"><time>{{ dateTime(message.created_at) }}</time> · {{ message.from_operator ? 'Подрядчик' : 'Клиент' }}: {{ message.body }}</li></ol>
+                        </section>
+                    </template>
+                </details>
                 <details class="version-details" @toggle="$event.target.open && !proposalDetails[item.id] && loadProposalDetails(item)">
                     <summary>История и версии</summary>
                     <template v-if="proposalDetails[item.id]">

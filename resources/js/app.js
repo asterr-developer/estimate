@@ -142,8 +142,8 @@ createApp({
         const importDialog = ref(null);
         const importResult = ref(null);
         let nextId = 1;
-        const line = (name = '', price = 0) => ({ id: nextId++, name, price, quantity: 1, unit: 'усл.' });
-        const terms = { basis: '', price_type: 'fixed', valid_until: '', sender_details: '', sender_contact: '', client_details: '', starts_on: '', ends_on: '', advance_percent: 0, client_record_id: null, vat_mode: 'none', vat_rate: '' };
+        const line = (name = '', price = 0) => ({ id: nextId++, name, price, cost: '', quantity: 1, unit: 'шт.' });
+        const terms = { basis: '', price_type: 'fixed', valid_until: '', sender_details: '', sender_contact: '', client_details: '', starts_on: '', ends_on: '', advance_percent: 0, change_type: 'original', client_record_id: null, vat_mode: 'none', vat_rate: '' };
         const draft = ref({
             ...terms,
             stages: [], payments: [],
@@ -175,7 +175,7 @@ createApp({
             const { lines, stages, payments, ...fields } = draft.value;
             return { ...fields, payments: payments.map(({ label, percent, due_on }) => ({ label, percent, due_on })),
                 stages: stages.map(({ key, name, due_on }) => ({ key, name, due_on })),
-                lines: lines.map(({ name, quantity, price, unit, stage }) => ({ name, quantity, price, unit, stage })) };
+                lines: lines.map(({ name, quantity, price, unit, stage, cost }) => ({ name, quantity, price, unit, stage, ...(user.value && cost != null && cost !== '' ? { cost } : {}) })) };
         };
 
         async function loadCrmDeals(number = 1, signal) {
@@ -271,6 +271,7 @@ createApp({
                 listRequest?.abort();
                 proposalList.value = { items: [], has_next: false };
                 proposalDetails.value = {};
+                projectCards.value = {};
                 telegramInbox.value = [];
                 telegramReplies.value = {};
                 editing.value = {};
@@ -411,14 +412,19 @@ createApp({
             const stages = draft.value.stages.map(stage => ({ ...stage,
                 subtotal: lines.filter(row => row.stage === stage.key).reduce((sum, row) => sum + row.amount, 0),
             }));
+            const costs = draft.value.lines.map(row => toCents(row.cost));
+            const costKnown = user.value && costs.every(value => value !== null);
+            const costTotal = costKnown ? draft.value.lines.reduce((sum, row, index) => sum + costs[index] * Math.max(1, Math.trunc(Number(row.quantity) || 1)), 0) : 0;
             return { ...draft.value, stages, lines, subtotal, discount_amount, vat_amount, vat_base,
-                total, advance, balance: total - advance, payments, share };
+                total, advance, balance: total - advance, payments, share, costKnown, profit: vat_base - costTotal,
+                marginPercent: vat_base ? Math.round((vat_base - costTotal) * 10000 / vat_base) / 100 : 0 };
         });
         const shareUrl = computed(() => issued.value && new URL('/p/' + issued.value.token, location.origin).href);
         const proposalNumber = id => 'КП-' + String(id).padStart(4, '0');
         const proposalList = ref({ items: [], has_next: false });
         const proposalPage = ref(1);
         const proposalDetails = ref({});
+        const projectCards = ref({});
         let listRequest;
         let searchTimer;
 
@@ -451,7 +457,12 @@ createApp({
         async function loadProposalDetails(item) {
             await send(async () => {
                 const details = await api('/proposal-list/' + item.token);
-                if (page.value === '/history') proposalDetails.value[item.id] = details;
+                proposalDetails.value[item.id] = details;
+            });
+        }
+        async function loadProjectCard(item) {
+            await send(async () => {
+                projectCards.value[item.id] = await api('/projects/' + item.token);
             });
         }
         const versions = computed(() => new Map(history.value.map(item => [item.id, item])));
@@ -473,17 +484,26 @@ createApp({
                 const before = stageText(beforeStages[index]), after = stageText(afterStages[index]);
                 if (before !== after) descriptions.push({ label: 'Этап ' + (index + 1), before, after });
             }
+            const paymentText = payment => payment ? [payment.label, payment.percent + '%',
+                payment.due_on?.split('-').reverse().join('.'), payment.amount != null ? formatMoney(payment.amount) : null]
+                .filter(Boolean).join(' · ') : 'нет платежа';
+            const beforePayments = previous.payments ?? [], afterPayments = current.payments ?? [];
+            for (let index = 0; index < Math.max(beforePayments.length, afterPayments.length); index++) {
+                const before = paymentText(beforePayments[index]), after = paymentText(afterPayments[index]);
+                if (before !== after) descriptions.push({ label: 'Платёж ' + (index + 1), before, after });
+            }
             for (const [key, label] of Object.entries({
                 title: 'Проект', sender: 'Подрядчик', client: 'Заказчик', sender_details: 'Реквизиты подрядчика',
                 client_details: 'Реквизиты заказчика', starts_on: 'Начало работ', ends_on: 'Окончание работ',
                 valid_until: 'Действительно по', price_type: 'Вид цены', discount: 'Скидка', total: 'Итого', basis: 'Основание', notes: 'Условия',
-                advance_percent: 'Аванс, %',
+                advance_percent: 'Аванс, %', change_type: 'Тип редакции',
                 vat_mode: 'Режим НДС', vat_rate: 'Ставка НДС', vat_amount: 'Сумма НДС',
             })) {
                 const readable = value => value == null || value === '' ? 'Не указано'
                     : ['total', 'vat_amount'].includes(key) ? formatMoney(value)
                     : ['discount', 'vat_rate'].includes(key) ? value + '%'
                     : key === 'vat_mode' ? ({ none: 'Без НДС', added: 'Сверху', included: 'Включён' })[value]
+                    : key === 'change_type' ? ({ original: 'Исходная смета', revision: 'Новая редакция', additional_work: 'Допработы' })[value]
                     : key === 'price_type' ? (value === 'fixed' ? 'Твёрдая' : 'Приблизительная')
                     : ['starts_on', 'ends_on', 'valid_until'].includes(key) ? value.split('-').reverse().join('.') : value;
                 const before = readable(previous[key]), after = readable(current[key]);
@@ -492,19 +512,24 @@ createApp({
             return descriptions;
         }
 
-        async function duplicate(item) {
-            if (!window.confirm('Заменить текущий черновик копией этого предложения?')) return;
-            if (!item.snapshot.lines) {
+        async function duplicate(item, changeType = 'revision') {
+            const additional = changeType === 'additional_work';
+            if (!window.confirm(additional ? 'Начать смету на допработы? Текущий редактор будет очищен.' : 'Заменить текущий черновик копией этого предложения?')) return;
+            if (!item.snapshot.lines || (user.value && !item.internal_costs)) {
                 await loadProposalDetails(item);
-                item = proposalDetails.value[item.id]?.item;
+                const details = proposalDetails.value[item.id];
+                item = details?.item;
+                if (item) item.internal_costs = details?.internal_costs ?? {};
                 if (!item) return;
             }
-            const { subtotal, total, discount_amount, advance, balance, vat_base, vat_amount, valid_until, lines, payments, ...fields } = item.snapshot;
-            draft.value = { ...terms, stages: [], ...fields, revision_of: item.id,
+            const internalCosts = item.internal_costs ?? {};
+            const { subtotal, total, discount_amount, advance, balance, vat_base, vat_amount, valid_until, lines, payments, change_type, ...fields } = item.snapshot;
+            draft.value = { ...terms, stages: [], ...fields, revision_of: item.id, change_type: changeType,
                 client_record_id: records.value.clients.some(row => row.id === item.client_record_id) ? item.client_record_id : null,
-                payments: (payments ?? []).map(({ label, percent, due_on }) => ({ label, percent, due_on, id: nextId++ })),
-                lines: lines.map(({ name, price, quantity, unit, stage }) => ({
-                ...line(name, price), quantity, unit: unit ?? 'усл.', stage,
+                ...(additional ? { stages: [], starts_on: '', ends_on: '', notes: '' } : {}),
+                payments: additional ? [] : (payments ?? []).map(({ label, percent, due_on }) => ({ label, percent, due_on, id: nextId++ })),
+                lines: additional ? [line()] : lines.map(({ name, price, quantity, unit, stage }, index) => ({
+                ...line(name, price), quantity, unit: unit ?? 'усл.', stage, cost: internalCosts[index] ?? ''
             })) };
             issued.value = null;
             draftId.value = null;
@@ -548,6 +573,7 @@ createApp({
                     history.value = proposals;
                 } else if (path === '/history') {
                     proposalDetails.value = {};
+                projectCards.value = {};
                     await loadProposalList();
                 } else if (['/workspace', '/today', '/telegram-inbox'].includes(path)) {
                     history.value = await api('/proposals', undefined, controller.signal);
@@ -732,7 +758,7 @@ createApp({
             timeZone: 'Europe/Moscow' }).format(new Date(value.replace(' ', 'T') + 'Z'));
 
         return { page, linkedDraft, crmResults, crmPage, openCrmDeal, changeCrmPage: number => send(() => loadCrmDeals(number)), catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
-            shareField, proposalNumber, formatMoney, addLine, issue, accept, copyLink, query, proposalList, proposalPage, loadProposalList, proposalDetails, loadProposalDetails, draftSaved,
+            shareField, proposalNumber, formatMoney, addLine, issue, accept, copyLink, query, proposalList, proposalPage, loadProposalList, proposalDetails, loadProposalDetails, projectCards, loadProjectCard, draftSaved,
             duplicate, newDraft, withdraw, statusFilter, statusLabels, statusNames,
             pdfUrl: item => '/api/proposals/' + item.token + '/pdf', user, sessionReady, records, draftId, accountForm, register,
             accountDialog, authenticate, signOut, saveDraft, openDraft, selectClient, saveRecord, removeRecord, editing, notice,

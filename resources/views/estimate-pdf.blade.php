@@ -51,6 +51,7 @@
     <h1>Смета на выполнение работ</h1>
     @if($proposal['revision_of'])<p class="meta">Версия сметы № {{ str_pad((string) $proposal['revision_of'], 4, '0', STR_PAD_LEFT) }}</p>@endif
     @if($proposal['status'] === 'withdrawn')<p><strong>Предложение отозвано {{ $date($proposal['withdrawn_at']) }}</strong></p>@endif
+    @if(($data['change_type'] ?? null) === 'additional_work')<p class="meta">Предложение по дополнительным работам</p>@endif
     <p><strong>Проект:</strong> {{ $data['title'] }}</p>
     <p><strong>Подрядчик:</strong> {{ $data['sender'] }}</p>
     @if(!empty($data['sender_details']))<p class="party-details">{{ $data['sender_details'] }}</p>@endif

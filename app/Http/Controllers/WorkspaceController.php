@@ -133,7 +133,9 @@ class WorkspaceController extends Controller
                 'stages' => 'nullable|array|list|max:10', 'stages.*' => 'array:key,name,due_on',
                 'stages.*.key' => 'required|alpha_dash:ascii|max:40|distinct',
                 'stages.*.name' => 'nullable|string|max:100', 'stages.*.due_on' => 'nullable|date_format:Y-m-d',
-                'lines' => 'required|array|list|min:1|max:30', 'lines.*' => 'array:name,unit,price,quantity,stage',
+                'lines' => 'required|array|list|min:1|max:30', 'lines.*' => 'array:name,unit,price,quantity,stage,cost',
+                'change_type' => 'nullable|in:original,revision,additional_work',
+                'lines.*.cost' => ['nullable', Money::priceRule()],
                 'lines.*.stage' => 'nullable|alpha_dash:ascii|max:40',
                 'lines.*.name' => 'nullable|string|max:120', 'lines.*.unit' => 'nullable|string|max:16',
                 'lines.*.price' => ['nullable', Money::priceRule()], 'lines.*.quantity' => 'nullable|integer|between:0,999',
@@ -141,7 +143,7 @@ class WorkspaceController extends Controller
         };
         $data = $request->validate($rules);
         if ($kind === 'templates') {
-            unset($data['client'], $data['client_details'], $data['client_record_id'], $data['revision_of'], $data['valid_until']);
+            unset($data['client'], $data['client_details'], $data['client_record_id'], $data['revision_of'], $data['change_type'], $data['valid_until']);
         }
         $query = $this->recordsQuery($request, $kind);
         $entry = ['payload' => json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), 'updated_at' => now()];

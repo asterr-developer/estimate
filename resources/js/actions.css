@@ -1,0 +1,27 @@
+.primary, .secondary {
+    display: inline-flex;
+    min-height: 44px;
+    max-width: 100%;
+    align-items: center;
+    justify-content: center;
+    gap: .4rem;
+    padding: .55rem .85rem;
+    border: 1px solid transparent;
+    border-radius: .6rem;
+    font-weight: 670;
+    line-height: 1.25;
+    text-align: center;
+    text-decoration: none;
+}
+.primary { background: var(--green); border-color: var(--green); color: #fff; }
+.secondary { background: #fff; border-color: #b9cdc1; color: #245646; }
+.secondary.add-action { background: #e7f2e9; border-color: #b6cebd; color: #1d503e; }
+.secondary.danger-action { color: #863d34; }
+.primary:hover:not(:disabled) { background: #19483b; border-color: #19483b; }
+.secondary:hover:not(:disabled) { background: #edf5ee; border-color: #83a793; }
+.secondary.danger-action:hover:not(:disabled) { background: #faefec; border-color: #cc9d93; }
+:is(.primary, .secondary):active:not(:disabled) { box-shadow: inset 0 0 0 1px currentColor; }
+.action-icon { width: 1rem; height: 1rem; flex: 0 0 1rem; }
+@media (prefers-reduced-motion: no-preference) {
+    .primary, .secondary { transition: background-color 140ms ease-out, border-color 140ms ease-out; }
+}

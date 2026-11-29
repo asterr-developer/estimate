@@ -1,5 +1,6 @@
 <article class="paper">
         <div class="paper-top"><span>Коммерческое предложение</span><span>{{ number || 'Черновик' }}</span></div>
+                    <p v-if="data.change_type === 'additional_work'" class="meta">Предложение по дополнительным работам</p>
         <h2>{{ data.title || 'Название проекта' }}</h2>
         <dl class="parties">
             <div><dt>Подрядчик</dt><dd>{{ data.sender || '—' }}</dd><small v-if="data.sender_details">{{ data.sender_details }}</small><small v-if="data.sender_contact">{{ data.sender_contact }}</small></div>
