@@ -43,6 +43,7 @@ final class ProposalWorkbook
                 'revision' => 'Редакция сметы',
                 default => 'Исходная смета',
             }],
+            ...(!empty($data['variant']) ? [['Вариант', $data['variant'] === 'base' ? 'Базовый' : 'Расширенный']] : []),
         ], [29, 76]);
         foreach (['B12:B13', 'B16:B18'] as $range) {
             $summary->getStyle($range)->getNumberFormat()->setFormatCode('#,##0.00');

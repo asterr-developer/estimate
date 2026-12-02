@@ -114,6 +114,23 @@ class MiniAppController extends Controller
         return ['ok' => true];
     }
 
+    public function status(Request $request)
+    {
+        $user = $request->user();
+        $threads = DB::table('mini_requests')->where('user_id', $user->id);
+        $deliveries = DB::table('proposal_reminder_deliveries as d')->join('proposals as p', 'p.id', '=', 'd.proposal_id')
+            ->where('p.owner', 'user:'.$user->id);
+        $lastAttempt = (clone $deliveries)->latest('d.created_at')->orderBy('d.event_key')->first(['d.status', 'd.created_at']);
+
+        return response()->json([
+            'last_request_at' => $threads->max('updated_at'),
+            'last_reminder_at' => (clone $deliveries)->where('d.status', 'sent')->max('d.created_at'),
+            'last_reminder_status' => $lastAttempt?->status,
+            'reminders_configured' => (int) config('miniapp.owner_id') === (int) $user->id
+                && filled(config('miniapp.token')) && filled(config('miniapp.reminder_chat_id')),
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
     public function inbox(Request $request)
     {
         return response()->json($this->threads($request->user()->id))->header('Cache-Control', 'private, no-store');

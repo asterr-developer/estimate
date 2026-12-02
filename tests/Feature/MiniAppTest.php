@@ -40,6 +40,11 @@ class MiniAppTest extends TestCase
         Bus::assertDispatched(NotifyMiniClient::class);
         $this->getJson('/api/mini', $headers)->assertJsonPath('requests.0.share_token', $proposal['token'])
             ->assertJsonPath('requests.0.messages.1.body', "Готово\n\nГотовая смета: https://estimate.example.test/p/".$proposal['token']);
+        $this->getJson('/api/proposals/'.$proposal['token'])->assertOk()
+            ->assertJsonPath('snapshot.title', 'Сайт')
+            ->assertJsonPath('snapshot.total', 3600000);
+        $this->get('/api/proposals/'.$proposal['token'].'/pdf')->assertOk()
+            ->assertHeader('Content-Type', 'application/pdf');
     }
 
     public function test_retry_and_project_threads_use_explicit_links(): void

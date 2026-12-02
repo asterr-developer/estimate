@@ -23,6 +23,7 @@ Route::prefix('api/mini')->controller(MiniAppController::class)->group(function 
 });
 Route::prefix('api/telegram')->middleware('auth')->controller(MiniAppController::class)->group(function () {
     Route::get('/inbox', 'inbox');
+    Route::get('/status', 'status');
     Route::post('/inbox/{thread}/reply', 'reply')->whereNumber('thread');
 });
 

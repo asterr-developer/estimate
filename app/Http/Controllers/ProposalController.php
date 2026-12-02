@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use Dompdf\Dompdf;
 use Dompdf\Options;
 use App\Support\Money;
+use App\Support\ProjectTotals;
 use App\Support\ProposalWorkbook;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -90,7 +91,14 @@ class ProposalController extends Controller
 
             return array_intersect_key($item, array_flip(['id', 'token', 'status', 'revision_of', 'revision_requested_at'])) + [
                 'archived_at' => $row->archived_at,
-                'snapshot' => array_intersect_key($item['snapshot'], array_flip(['title', 'client', 'total'])),
+                'next_action' => match (true) {
+                    $row->archived_at !== null => null,
+                    $item['status'] === 'changes' => 'review_changes',
+                    $item['status'] === 'accepted' && collect($summary['schedule'])->contains('overdue', true) => 'check_payment',
+                    $item['status'] === 'accepted' => 'additional_work',
+                    default => null,
+                },
+                'snapshot' => array_intersect_key($item['snapshot'], array_flip(['title', 'client', 'total', 'variant'])),
                 'payment_summary' => ['paid' => $summary['paid'], 'remaining' => $summary['remaining']],
                 'margin' => $this->margin($costs->get($row->id, collect()), $item['snapshot']),
             ];
@@ -156,7 +164,7 @@ class ProposalController extends Controller
             ->orderBy('paid_on')->orderBy('id')->get(['id', 'proposal_id', 'payment_index', 'amount', 'paid_on', 'reference'])->groupBy('proposal_id');
         $costs = $this->costsFor($ids);
         $items = $versions->map(function ($row) use ($receipts, $costs) {
-            $item = $this->serialize($row);
+            $item = $this->serialize($row, includeAgreement: true);
             $entries = $receipts->get($row->id, collect());
             $item['receipts'] = $entries->values();
             $item['payment_summary'] = $this->paymentSummary($item['snapshot'],
@@ -174,6 +182,7 @@ class ProposalController extends Controller
 
         return response()->json([
             'project' => ['deal_key' => $current->crm_deal_key, 'client' => $this->serialize($current)['snapshot']['client']],
+            'summary' => ProjectTotals::summarize($items),
             'versions' => $items, 'stages' => $latest['snapshot']['stages'] ?? [], 'threads' => $threads,
         ])->header('Cache-Control', 'private, no-store');
     }
@@ -190,6 +199,9 @@ class ProposalController extends Controller
         abort_if($previousKey !== null && $draft?->crm_deal_key !== null && $previousKey !== $draft->crm_deal_key, 422);
 
         $id = DB::transaction(function () use ($owner, $previousKey, $draft, $revisionOf, $clientRecordId, $data, $costs) {
+            if ($revisionOf !== null && $data['change_type'] === 'revision') {
+                abort_unless(DB::table('proposals')->where('owner', $owner)->lockForUpdate()->find($revisionOf), 404);
+            }
             $thread = $draft ? DB::table('mini_requests')->where('user_id', $draft->user_id)
                 ->where('draft_id', $draft->id)->orderBy('id')->value('id') : null;
             $id = DB::table('proposals')->insertGetId([
@@ -258,13 +270,14 @@ class ProposalController extends Controller
             'stages.*.name' => 'required|string|max:100',
             'stages.*.due_on' => 'nullable|date_format:Y-m-d',
             'lines' => 'required|array|list|min:1|max:30',
-            'lines.*' => 'required|array:name,quantity,price,unit,stage,cost',
+            'lines.*' => 'required|array:name,quantity,price,unit,stage,cost,optional',
             'lines.*.name' => 'required|string|max:120',
             'lines.*.stage' => 'nullable|alpha_dash:ascii|max:40',
             'lines.*.unit' => 'nullable|string|max:16',
             'lines.*.quantity' => 'required|integer|between:1,999',
             'lines.*.price' => ['required', Money::priceRule()],
             'lines.*.cost' => ['nullable', Money::priceRule()],
+            'lines.*.optional' => 'sometimes|boolean',
         ]);
         $owner = $this->owner($request);
         $revisionOf = $data['revision_of'] ?? null;
@@ -297,7 +310,6 @@ class ProposalController extends Controller
             $stageTotals[$stage['key']] = 0;
         }
 
-        $total = 0;
         $costs = [];
         foreach ($data['lines'] as $index => &$line) {
             if (isset($line['cost']) && $line['cost'] !== '') $costs[$index] = Money::cents($line['cost']);
@@ -308,18 +320,42 @@ class ProposalController extends Controller
                 ? intdiv($line['price_cents'], 100)
                 : number_format($line['price_cents'] / 100, 2, '.', '');
             $line['amount'] = $line['quantity'] * $line['price_cents'];
-            $total += $line['amount'];
             $stage = $line['stage'] ?? null;
             if ($stage !== null) {
                 if (!array_key_exists($stage, $stageTotals)) {
                     throw ValidationException::withMessages(["lines.$index.stage" => 'Выберите существующий этап.']);
                 }
-                $stageTotals[$stage] += $line['amount'];
             }
         }
         unset($line);
+
+        $data = $this->calculateTotals($data);
+        $baseLines = array_filter($data['lines'], fn ($line) => empty($line['optional']));
+        if (count($baseLines) !== count($data['lines'])) {
+            if ($baseLines === []) {
+                throw ValidationException::withMessages(['lines' => 'Добавьте хотя бы одну позицию в базовый вариант.']);
+            }
+            $data['variant'] = 'expanded';
+            $base = $data;
+            $base['variant'] = 'base';
+            $base['lines'] = array_values($baseLines);
+            $data['base_option'] = $this->calculateTotals($base);
+        }
+
+        return [$data, $owner, $revisionOf, $clientRecordId, $costs];
+    }
+
+    private function calculateTotals(array $data): array
+    {
+        $total = array_sum(array_column($data['lines'], 'amount'));
+        $stageTotals = [];
+        foreach ($data['lines'] as $line) {
+            if (isset($line['stage'])) {
+                $stageTotals[$line['stage']] = ($stageTotals[$line['stage']] ?? 0) + $line['amount'];
+            }
+        }
         foreach ($data['stages'] as &$stage) {
-            $stage['subtotal'] = $stageTotals[$stage['key']];
+            $stage['subtotal'] = $stageTotals[$stage['key']] ?? 0;
         }
         unset($stage);
 
@@ -353,30 +389,122 @@ class ProposalController extends Controller
         $data['advance'] = Money::ratio($data['total'], $data['advance_percent']);
         $data['balance'] = $data['total'] - $data['advance'];
 
-        return [$data, $owner, $revisionOf, $clientRecordId, $costs];
+        return $data;
     }
 
     public function show(string $token)
     {
-        $proposal = $this->serialize($this->find($token));
+        $row = $this->find($token);
+        $proposal = $this->serialize($row);
+        if ($proposal['revision_of']) {
+            $previous = DB::table('proposals')->where('owner', $row->owner)->find($proposal['revision_of']);
+            if ($previous) {
+                $snapshot = json_decode($previous->snapshot, true, flags: JSON_THROW_ON_ERROR);
+                if (($snapshot['client'] ?? null) === ($proposal['snapshot']['client'] ?? null)) {
+                    $proposal['comparison'] = [
+                        'previous_id' => $previous->id,
+                        'total_delta' => $proposal['snapshot']['total'] - $snapshot['total'],
+                        'schedule_changed' => ($proposal['snapshot']['payments'] ?? []) !== ($snapshot['payments'] ?? []),
+                        'dates_changed' => ($proposal['snapshot']['starts_on'] ?? null) !== ($snapshot['starts_on'] ?? null)
+                            || ($proposal['snapshot']['ends_on'] ?? null) !== ($snapshot['ends_on'] ?? null),
+                    ];
+                }
+            }
+        }
+
+        if ($replacement = $this->replacement($row, $proposal)) {
+            $proposal['replacement'] = $replacement;
+        }
         unset($proposal['client_record_id']);
 
         return response()->json($proposal)->header('Cache-Control', 'private, no-store');
     }
 
+    private function replacement(object $row, array $proposal): ?array
+    {
+        $next = DB::table('proposals')->where('owner', $row->owner)->where('revision_of', $row->id)
+            ->whereNull('withdrawn_at')->whereNull('archived_at')
+            ->where('snapshot->change_type', 'revision')
+            ->where('snapshot->client', $proposal['snapshot']['client'])
+            ->latest('id')->first(['id', 'share_token']);
+
+        return $next ? ['id' => $next->id, 'token' => $next->share_token] : null;
+    }
+
+    private function ensureCurrent(object $row, array $proposal): void
+    {
+        if ($this->replacement($row, $proposal)) {
+            throw ValidationException::withMessages(['proposal' => 'Выпущена новая версия. Откройте актуальное предложение.']);
+        }
+    }
+
     public function accept(Request $request, string $token)
     {
-        $data = $request->validate(['name' => 'required|string|max:100']);
-        $proposal = $this->serialize($this->find($token));
-        if ($proposal['status'] === 'withdrawn') {
-            throw ValidationException::withMessages(['name' => 'Предложение отозвано.']);
-        }
-        if ($proposal['accepted_at'] === null && $proposal['expired']) {
-            throw ValidationException::withMessages(['name' => 'Срок действия предложения истёк.']);
-        }
+        $data = $request->validate(['name' => 'required|string|max:100', 'variant' => 'nullable|in:base,expanded']);
+        DB::transaction(function () use ($token, $data) {
+            $row = DB::table('proposals')->where('share_token', $token)->lockForUpdate()->first();
+            abort_unless($row, 404);
+            $proposal = $this->serialize($row);
+            if ($proposal['status'] === 'withdrawn' || ($proposal['accepted_at'] === null && $proposal['expired'])) {
+                throw ValidationException::withMessages(['name' => 'Предложение отозвано или срок его действия истёк.']);
+            }
+            $snapshot = $proposal['snapshot'];
+            $variant = $data['variant'] ?? null;
+            if ($proposal['accepted_at'] !== null) {
+                if ($variant !== null && $variant !== ($snapshot['variant'] ?? null)) {
+                    throw ValidationException::withMessages(['variant' => 'Другой вариант уже согласован.']);
+                }
+                return;
+            }
+            $this->ensureCurrent($row, $proposal);
+            if (isset($snapshot['base_option']) !== ($variant !== null)) {
+                throw ValidationException::withMessages(['variant' => 'Проверьте выбранный вариант предложения.']);
+            }
 
-        DB::table('proposals')->where('share_token', $token)->whereNull('accepted_at')->whereNull('withdrawn_at')
-            ->update(['accepted_by' => $data['name'], 'accepted_at' => now()]);
+            $agreement = null;
+            if ($variant !== null) {
+                $expanded = $snapshot;
+                unset($expanded['base_option']);
+                $agreement = ['base' => $snapshot['base_option'], 'expanded' => $expanded];
+            }
+            $feedback = $proposal['line_feedback'];
+            if ($variant === 'base') {
+                $indexes = [];
+                foreach ($snapshot['lines'] as $index => $line) {
+                    if (empty($line['optional'])) $indexes[$index] = count($indexes);
+                }
+                $costs = DB::table('proposal_costs')->where('proposal_id', $row->id);
+                $previousCosts = $costs->pluck('unit_cost_cents', 'line_index');
+                $costs->delete();
+                foreach ($indexes as $from => $to) {
+                    if ($previousCosts->has($from)) {
+                        DB::table('proposal_costs')->insert([
+                            'proposal_id' => $row->id, 'line_index' => $to, 'unit_cost_cents' => $previousCosts[$from],
+                        ]);
+                    }
+                }
+                $feedback = array_values(array_filter($feedback, fn ($note) => isset($indexes[$note['index']])));
+                foreach ($feedback as &$note) {
+                    $note['index'] = $indexes[$note['index']];
+                }
+                unset($note);
+                $snapshot = $snapshot['base_option'];
+            }
+            unset($snapshot['base_option']);
+            if ($agreement !== null) {
+                $snapshot['_offered_variants'] = $agreement;
+            }
+            foreach ($snapshot['lines'] as &$line) {
+                unset($line['optional']);
+            }
+            unset($line);
+
+            DB::table('proposals')->where('id', $row->id)->update([
+                'accepted_by' => $data['name'], 'accepted_at' => now(),
+                'snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                'line_feedback' => json_encode($feedback, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            ]);
+        }, 3);
 
         return $this->show($token);
     }
@@ -403,20 +531,24 @@ class ProposalController extends Controller
             'positions.*.index' => 'required|integer|min:0|distinct',
             'positions.*.comment' => 'required|string|max:500',
         ]);
-        $proposal = $this->serialize($this->find($token));
-        foreach ($data['positions'] ?? [] as $position) {
-            if (!isset($proposal['snapshot']['lines'][$position['index']])) {
-                throw ValidationException::withMessages(['positions' => 'Позиция отсутствует в этой версии сметы.']);
+        DB::transaction(function () use ($token, $data) {
+            $row = DB::table('proposals')->where('share_token', $token)->lockForUpdate()->first();
+            abort_unless($row, 404);
+            $proposal = $this->serialize($row);
+            $this->ensureCurrent($row, $proposal);
+            foreach ($data['positions'] ?? [] as $position) {
+                if (!isset($proposal['snapshot']['lines'][$position['index']])) {
+                    throw ValidationException::withMessages(['positions' => 'Позиция отсутствует в этой версии сметы.']);
+                }
             }
-        }
-        if (!in_array($proposal['status'], ['pending', 'changes'], true)) {
-            throw ValidationException::withMessages(['comment' => 'Запрос правок для этого предложения недоступен.']);
-        }
-        DB::table('proposals')->where('share_token', $token)->whereNull('accepted_at')->whereNull('withdrawn_at')
-            ->whereNull('revision_requested_at')->update([
+            if (!in_array($proposal['status'], ['pending', 'changes'], true)) {
+                throw ValidationException::withMessages(['comment' => 'Запрос правок для этого предложения недоступен.']);
+            }
+            DB::table('proposals')->where('id', $row->id)->whereNull('revision_requested_at')->update([
                 'revision_comment' => $data['comment'] ?? null, 'revision_requested_at' => now(),
                 'line_feedback' => json_encode($data['positions'] ?? [], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
             ]);
+        }, 3);
 
         return $this->show($token);
     }
@@ -461,7 +593,11 @@ class ProposalController extends Controller
                 throw ValidationException::withMessages(['amount' => 'Этот идентификатор уже использован.']);
             }
             $index = (int) $data['payment_index'];
-            $schedule = $this->paymentSummary($this->serialize($row)['snapshot'], []);
+            $snapshot = $this->serialize($row)['snapshot'];
+            if (isset($snapshot['base_option'])) {
+                throw ValidationException::withMessages(['amount' => 'Сначала заказчик должен выбрать вариант сметы.']);
+            }
+            $schedule = $this->paymentSummary($snapshot, []);
             $payment = $schedule['schedule'][$index] ?? null;
             $paid = DB::table('proposal_receipts')->where('proposal_id', $row->id)->where('payment_index', $index)
                 ->whereNull('voided_at')->sum('amount');
@@ -539,9 +675,9 @@ class ProposalController extends Controller
         return $row;
     }
 
-    public function download(string $token)
+    public function download(Request $request, string $token)
     {
-        $proposal = $this->serialize($this->find($token));
+        $proposal = $this->proposalForDownload($request, $token);
         $number = str_pad((string) $proposal['id'], 4, '0', STR_PAD_LEFT);
         $pdf = new Dompdf(new Options([
             'defaultFont' => 'DejaVu Sans',
@@ -564,9 +700,9 @@ class ProposalController extends Controller
         ]);
     }
 
-    public function spreadsheet(string $token, ProposalWorkbook $workbook)
+    public function spreadsheet(Request $request, string $token, ProposalWorkbook $workbook)
     {
-        $proposal = $this->serialize($this->find($token));
+        $proposal = $this->proposalForDownload($request, $token);
         $number = str_pad((string) $proposal['id'], 4, '0', STR_PAD_LEFT);
 
         return response()->streamDownload(fn () => $workbook->stream($proposal), "estimate-$number.xlsx", [
@@ -574,6 +710,16 @@ class ProposalController extends Controller
             'Cache-Control' => 'private, no-store',
             'X-Content-Type-Options' => 'nosniff',
         ]);
+    }
+
+    private function proposalForDownload(Request $request, string $token): array
+    {
+        $proposal = $this->serialize($this->find($token));
+        if ($request->query('variant') === 'base' && isset($proposal['snapshot']['base_option'])) {
+            $proposal['snapshot'] = $proposal['snapshot']['base_option'];
+        }
+        unset($proposal['snapshot']['base_option']);
+        return $proposal;
     }
 
     private function find(string $token): object
@@ -596,9 +742,11 @@ class ProposalController extends Controller
         return $request->session()->get('proposal_owner');
     }
 
-    private function serialize(object $row): array
+    private function serialize(object $row, bool $includeAgreement = false): array
     {
         $snapshot = json_decode($row->snapshot, true, flags: JSON_THROW_ON_ERROR);
+        $agreement = $snapshot['_offered_variants'] ?? null;
+        unset($snapshot['_offered_variants']);
         $validUntil = $snapshot['valid_until'] ?? null;
         $expired = $validUntil !== null && $validUntil < today('Europe/Moscow')->toDateString();
 
@@ -623,6 +771,7 @@ class ProposalController extends Controller
                 default => 'pending',
             },
             'snapshot' => $snapshot,
+            ...($includeAgreement && $agreement !== null ? ['offered_variants' => $agreement] : []),
         ];
     }
 }

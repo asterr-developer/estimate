@@ -1,3 +1,4 @@
+import { typicalServices } from './catalog-selection.js';
 import { computed, createApp, ref } from 'vue';
 import { render } from './mini.html?vue-template';
 import './mini.css';
@@ -80,8 +81,7 @@ createApp({
             cart.value[item.id] = Math.max(0, Math.min(999, Math.trunc(Number(quantity) || 0)));
         }
         function bundle() {
-            const preferred = catalog.value.filter(item => /аудит|проектирован|дизайн|в[её]рстк/i.test(item.name)).slice(0, 3);
-            for (const item of preferred.length ? preferred : catalog.value.slice(0, 3)) change(item, cart.value[item.id] || 1);
+            for (const item of typicalServices(catalog.value)) change(item, cart.value[item.id] || 1);
             tab('cart');
         }
         function ask(item) {

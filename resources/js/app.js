@@ -1,3 +1,4 @@
+import { typicalServices } from './catalog-selection.js';
 import { computed, createApp, nextTick, ref, watch } from 'vue';
 import { createRouter, createWebHistory, useRoute, useRouter } from 'vue-router';
 import { render } from './estimate.html?vue-template';
@@ -69,17 +70,39 @@ createApp({
         const telegramInbox = ref([]);
         const telegramReplies = ref({});
 
+        const telegramStatus = ref(null);
+        const exchange = ref({ crm: {}, telegram: {} });
+        async function trackExchange(key, operation, signal) {
+            exchange.value[key] = { ...exchange.value[key], busy: true };
+            try {
+                const result = await operation();
+                if (!signal?.aborted) exchange.value[key] = { lastSuccess: new Date().toISOString() };
+                return result;
+            } catch (failure) {
+                if (!signal?.aborted) exchange.value[key] = { ...exchange.value[key], busy: false, error: failure.message };
+                throw failure;
+            }
+        }
+
         async function loadTelegramInbox(signal) {
-            telegramInbox.value = await api('/telegram/inbox', undefined, signal);
+            telegramInbox.value = await trackExchange('telegram', () => api('/telegram/inbox', undefined, signal), signal);
+        }
+
+        async function checkTelegram() {
+            await send(async () => {
+                await loadTelegramInbox();
+                telegramStatus.value = await api('/telegram/status');
+            });
         }
 
         function replyTelegram(item) {
             return send(async () => {
                 const form = telegramReplies.value[item.id] ?? {};
+                delete telegramFeedback.value[item.id];
                 await api('/telegram/inbox/' + item.id + '/reply', form);
                 telegramReplies.value[item.id] = { comment: '', proposal_id: '' };
                 await loadTelegramInbox();
-                notice.value = 'Ответ сохранён в обращении.';
+                telegramFeedback.value[item.id] = 'Ответ сохранён в обращении.';
             });
         }
         const draftId = ref(null);
@@ -102,23 +125,43 @@ createApp({
         const receiptData = ref(null);
         const receiptInput = ref({});
         const moscowDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' });
+        const draftUpdatedDay = value => {
+            if (!value) return null;
+            const date = new Date(value.replace(' ', 'T').replace(/^(\d{4}-\d{2}-\d{2}T[\d:.]+)$/, '$1Z'));
+            return Number.isNaN(date.getTime()) ? null : moscowDay.format(date);
+        };
         const followUps = computed(() => {
             const today = moscowDay.format(new Date());
             const horizon = new Date(today + 'T00:00:00Z');
             horizon.setUTCDate(horizon.getUTCDate() + 3);
             const stale = new Date(today + 'T00:00:00Z');
             stale.setUTCDate(stale.getUTCDate() - 7);
+            const staleDay = stale.toISOString().slice(0, 10);
             return {
                 changes: history.value.filter(item => !item.archived_at && item.status === 'changes'
                     && !history.value.some(version => version.revision_of === item.id && !['withdrawn', 'expired'].includes(version.status))),
                 expiring: history.value.filter(item => !item.archived_at && ['pending', 'changes'].includes(item.status) && item.snapshot.valid_until
                     && item.snapshot.valid_until >= today && item.snapshot.valid_until <= horizon.toISOString().slice(0, 10))
                     .sort((a, b) => a.snapshot.valid_until.localeCompare(b.snapshot.valid_until)),
-                stale: records.value.drafts.filter(item => item.updated_at.slice(0, 10) <= stale.toISOString().slice(0, 10)),
-                overdue: history.value.filter(item => !item.archived_at && item.status !== 'withdrawn'
-                    && item.payment_summary?.schedule.some(payment => payment.overdue)),
+                stale: records.value.drafts.filter(item => {
+                    const updatedDay = draftUpdatedDay(item.updated_at);
+                    return updatedDay && updatedDay <= staleDay;
+                }).sort((a, b) => a.updated_at.localeCompare(b.updated_at)),
+                overdue: history.value.filter(item => !item.archived_at && item.status === 'accepted')
+                    .flatMap(item => (item.payment_summary?.schedule ?? [])
+                        .flatMap((payment, index) => payment.overdue ? [{ ...item, payment, taskKey: item.id + ':' + index }] : []))
+                    .sort((a, b) => a.payment.due_on.localeCompare(b.payment.due_on)),
             };
         });
+        const todaySections = computed(() => [
+            ['changes', 'Запрошены правки'],
+            ['overdue', 'Просроченные платежи'],
+            ['expiring', 'Истекают за 3 дня'],
+            ['stale', 'Черновики без правок 7+ дней'],
+        ].sort(([first], [second]) =>
+            Number(Boolean(followUps.value[second].length)) - Number(Boolean(followUps.value[first].length))));
+        const draftUpdatedLabel = value => draftUpdatedDay(value)?.split('-').reverse().join('.');
+
         const accountDialog = ref(null);
         const reviewDialog = ref(null);
         const review = ref(null);
@@ -129,6 +172,8 @@ createApp({
         const shared = ref(null);
         const issued = ref(null);
         const clientName = ref('');
+        const clientVariant = ref('');
+        const reviewVariant = ref('expanded');
         const pending = ref(false);
         const loading = ref(false);
         const error = ref('');
@@ -139,6 +184,11 @@ createApp({
         const statusLabels = { pending: 'Ожидают ответа', changes: 'Запрошены правки', accepted: 'Приняты', expired: 'Просрочены', withdrawn: 'Отозваны' };
         const statusNames = { pending: 'Ожидает ответа', changes: 'Запрошены правки', accepted: 'Принято', expired: 'Срок истёк', withdrawn: 'Отозвано' };
         const draftSaved = ref(false);
+        const savedDraftSnapshot = ref(null);
+        const savingDraft = ref(false);
+        const previewActualSize = ref(false);
+        const recordFeedback = ref({});
+        const telegramFeedback = ref({});
         const importDialog = ref(null);
         const importResult = ref(null);
         let nextId = 1;
@@ -175,11 +225,11 @@ createApp({
             const { lines, stages, payments, ...fields } = draft.value;
             return { ...fields, payments: payments.map(({ label, percent, due_on }) => ({ label, percent, due_on })),
                 stages: stages.map(({ key, name, due_on }) => ({ key, name, due_on })),
-                lines: lines.map(({ name, quantity, price, unit, stage, cost }) => ({ name, quantity, price, unit, stage, ...(user.value && cost != null && cost !== '' ? { cost } : {}) })) };
+                lines: lines.map(({ name, quantity, price, unit, stage, cost, optional }) => ({ name, quantity, price, unit, stage, ...(optional ? { optional: true } : {}), ...(user.value && cost != null && cost !== '' ? { cost } : {}) })) };
         };
 
         async function loadCrmDeals(number = 1, signal) {
-            crmResults.value = await api('/workspace/crm-deals?page=' + number, undefined, signal);
+            crmResults.value = await trackExchange('crm', () => api('/workspace/crm-deals?page=' + number, undefined, signal), signal);
             crmPage.value = number;
         }
 
@@ -273,6 +323,8 @@ createApp({
                 proposalDetails.value = {};
                 projectCards.value = {};
                 telegramInbox.value = [];
+                exchange.value = { crm: {}, telegram: {} };
+                telegramStatus.value = null;
                 telegramReplies.value = {};
                 editing.value = {};
                 activeClient.value = null;
@@ -284,15 +336,34 @@ createApp({
             });
         }
 
+        function closeActionMenu(disclosure) {
+            disclosure.open = false;
+            if (disclosure.contains(document.activeElement)) disclosure.querySelector('summary').focus();
+        }
+
+        const draftSnapshot = computed(() => JSON.stringify(draft.value));
+        const draftStatus = computed(() => {
+            if (savingDraft.value) return 'Сохраняем…';
+            if (!user.value && draftSaved.value) return 'Сохранено в браузере';
+            if (draftId.value && savedDraftSnapshot.value === draftSnapshot.value) return 'Сохранено';
+            return 'Есть несохранённые изменения';
+        });
+
         function saveDraft() {
             return send(async () => {
-                const row = await api('/workspace/drafts' + (draftId.value ? '/' + draftId.value : ''), {
-                    ...payload(), version: draftVersion.value,
-                });
-                draftId.value = row.id;
-                draftVersion.value = row.version;
-                records.value.drafts = [row, ...records.value.drafts.filter(item => item.id !== row.id)];
-                notice.value = 'Черновик сохранён в кабинете.';
+                const snapshot = draftSnapshot.value;
+                savingDraft.value = true;
+                try {
+                    const row = await api('/workspace/drafts' + (draftId.value ? '/' + draftId.value : ''), {
+                        ...payload(), version: draftVersion.value,
+                    });
+                    draftId.value = row.id;
+                    draftVersion.value = row.version;
+                    records.value.drafts = [row, ...records.value.drafts.filter(item => item.id !== row.id)];
+                    savedDraftSnapshot.value = snapshot;
+                } finally {
+                    savingDraft.value = false;
+                }
             });
         }
 
@@ -302,6 +373,7 @@ createApp({
                 lines: item.data.lines.map(row => ({ ...row, id: nextId++ })) };
             draftId.value = item.id;
             draftVersion.value = item.version;
+            savedDraftSnapshot.value = draftSnapshot.value;
             issued.value = null;
             navigation.push('/');
         }
@@ -369,10 +441,11 @@ createApp({
 
         function saveRecord(kind, form) {
             return send(async () => {
+                delete recordFeedback.value[kind];
                 const row = await api('/workspace/' + kind + (form.id ? '/' + form.id : ''), form);
                 records.value[kind] = [row, ...records.value[kind].filter(item => item.id !== row.id)];
                 delete editing.value[kind];
-                notice.value = 'Запись справочника сохранена.';
+                recordFeedback.value[kind] = 'Запись сохранена.';
             });
         }
 
@@ -523,13 +596,13 @@ createApp({
                 if (!item) return;
             }
             const internalCosts = item.internal_costs ?? {};
-            const { subtotal, total, discount_amount, advance, balance, vat_base, vat_amount, valid_until, lines, payments, change_type, ...fields } = item.snapshot;
+            const { subtotal, total, discount_amount, advance, balance, vat_base, vat_amount, valid_until, lines, payments, change_type, variant, base_option, ...fields } = item.snapshot;
             draft.value = { ...terms, stages: [], ...fields, revision_of: item.id, change_type: changeType,
                 client_record_id: records.value.clients.some(row => row.id === item.client_record_id) ? item.client_record_id : null,
                 ...(additional ? { stages: [], starts_on: '', ends_on: '', notes: '' } : {}),
                 payments: additional ? [] : (payments ?? []).map(({ label, percent, due_on }) => ({ label, percent, due_on, id: nextId++ })),
-                lines: additional ? [line()] : lines.map(({ name, price, quantity, unit, stage }, index) => ({
-                ...line(name, price), quantity, unit: unit ?? 'усл.', stage, cost: internalCosts[index] ?? ''
+                lines: additional ? [line()] : lines.map(({ name, price, quantity, unit, stage, optional }, index) => ({
+                ...line(name, price), quantity, unit: unit ?? 'усл.', stage, optional: Boolean(base_option && optional), cost: internalCosts[index] ?? ''
             })) };
             issued.value = null;
             draftId.value = null;
@@ -558,6 +631,7 @@ createApp({
             });
             shared.value = null;
             clientName.value = '';
+            clientVariant.value = '';
             changeComment.value = '';
             lineComments.value = {};
             error.value = '';
@@ -591,6 +665,39 @@ createApp({
             }
         }, { immediate: true });
 
+        const catalogDialog = ref(null);
+        const catalogSelection = ref({});
+        const catalogChoices = computed(() => [
+            ...catalog.value.map((item, index) => ({ ...item, key: 'catalog-' + index })),
+            ...records.value.services.map(item => ({ ...item.data, key: 'service-' + item.id })),
+        ]);
+        const selectedServices = computed(() => catalogChoices.value.filter(item => catalogSelection.value[item.key] > 0));
+        function openCatalog() {
+            catalogSelection.value = {};
+            catalogDialog.value.showModal();
+        }
+        function selectTypicalServices() {
+            catalogSelection.value = Object.fromEntries(typicalServices(catalogChoices.value).map(item => [item.key, 1]));
+        }
+        function applyCatalog() {
+            if (!selectedServices.value.length || importBase.value + selectedServices.value.length > 30) return;
+            if (importBase.value === 0) draft.value.lines = [];
+            for (const item of selectedServices.value) {
+                addLine(item);
+                draft.value.lines.at(-1).quantity = Math.min(999, Math.max(1, Math.trunc(catalogSelection.value[item.key])));
+            }
+            catalogDialog.value.close();
+        }
+        function nextProposalAction(item) {
+            if (item.next_action === 'check_payment') return openReceipts(item);
+            if (item.next_action === 'additional_work') return duplicate(item, 'additional_work');
+            const details = document.getElementById('proposal-details-' + item.id);
+            if (details) {
+                details.open = true;
+                details.querySelector('summary')?.focus();
+            }
+        }
+
         function addLine(item) {
             if (draft.value.lines.length < 30) draft.value.lines.push(item ? { ...line(item.name, item.price), unit: item.unit ?? 'усл.' } : line());
         }
@@ -607,6 +714,7 @@ createApp({
             return send(async () => {
                 const input = { ...payload(), draft_id: draftId.value };
                 const result = await api('/review', input);
+                reviewVariant.value = 'expanded';
                 review.value = { ...result, input };
                 reviewError.value = '';
                 reviewDialog.value.showModal();
@@ -624,11 +732,15 @@ createApp({
             } catch (failure) { reviewError.value = failure.message; }
             finally { pending.value = false; }
         }
+        function openClientChanges() {
+            const section = document.getElementById('client-changes');
+            if (section) section.open = true;
+        }
         function accept() {
             const token = shared.value.token;
             return send(async () => {
-                const result = await api('/proposals/' + token + '/accept', { name: clientName.value });
-                if (shared.value?.token === token) shared.value = result;
+                const result = await api('/proposals/' + token + '/accept', { name: clientName.value, variant: clientVariant.value || null });
+                if (shared.value?.token === token) shared.value = { ...shared.value, ...result };
             });
         }
         function requestChanges() {
@@ -637,7 +749,7 @@ createApp({
                 const positions = Object.entries(lineComments.value).filter(([, comment]) => comment.trim())
                     .map(([index, comment]) => ({ index: Number(index), comment: comment.trim() }));
                 const result = await api('/proposals/' + token + '/changes', { comment: changeComment.value, positions });
-                if (shared.value?.token === token) shared.value = result;
+                if (shared.value?.token === token) shared.value = { ...shared.value, ...result };
                 changeComment.value = '';
             });
         }
@@ -707,6 +819,35 @@ createApp({
                 }
             });
         }
+        const paymentReminder = ref('');
+        const paymentReminderField = ref(null);
+        const paymentReminderDialog = ref(null);
+        const reminderFeedback = ref('');
+
+        function openPaymentReminder(item) {
+            const payment = item.payment;
+            const url = new URL('/p/' + item.token, location.origin);
+            paymentReminder.value = [
+                'Здравствуйте!',
+                'Напоминаем об оплате по смете ' + proposalNumber(item.id) + ' (' + item.snapshot.title + ').',
+                payment.label + ': к оплате ' + formatMoney(payment.remaining) + '. Срок: ' + payment.due_on.split('-').reverse().join('.') + '.',
+                'Смета: ' + url.href,
+            ].join('\n\n');
+            reminderFeedback.value = '';
+            paymentReminderDialog.value.showModal();
+        }
+
+        async function copyPaymentReminder() {
+            try {
+                await navigator.clipboard.writeText(paymentReminder.value);
+                reminderFeedback.value = 'Текст скопирован.';
+            } catch {
+                paymentReminderField.value.focus();
+                paymentReminderField.value.select();
+                reminderFeedback.value = 'Текст выделен. Скопируйте его вручную.';
+            }
+        }
+
         async function copyLink() {
             try {
                 await navigator.clipboard.writeText(shareUrl.value);
@@ -757,13 +898,13 @@ createApp({
         const dateTime = value => new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short',
             timeZone: 'Europe/Moscow' }).format(new Date(value.replace(' ', 'T') + 'Z'));
 
-        return { page, linkedDraft, crmResults, crmPage, openCrmDeal, changeCrmPage: number => send(() => loadCrmDeals(number)), catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
+        return { paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, crmResults, crmPage, openCrmDeal, changeCrmPage: number => send(() => loadCrmDeals(number)), catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
             shareField, proposalNumber, formatMoney, addLine, issue, accept, copyLink, query, proposalList, proposalPage, loadProposalList, proposalDetails, loadProposalDetails, projectCards, loadProjectCard, draftSaved,
             duplicate, newDraft, withdraw, statusFilter, statusLabels, statusNames,
             pdfUrl: item => '/api/proposals/' + item.token + '/pdf', user, sessionReady, records, draftId, accountForm, register,
             accountDialog, authenticate, signOut, saveDraft, openDraft, selectClient, saveRecord, removeRecord, editing, notice,
             reviewDialog, review, reviewError, openReview, versions, changes, templateName, templateDialog, saveTemplate, useTemplate,
-            activeClient, clientCard, clientProposals, clientDrafts, followUps, changeComment, requestChanges, addStage, removeStage,
+            activeClient, clientCard, clientProposals, clientDrafts, followUps, todaySections, draftUpdatedLabel, changeComment, requestChanges, addStage, removeStage,
             forgot, resetForm, resetPassword, moveStage, openClientCard, addPayment, unitPrice, toCents, importDialog,
             importResult, inspectImport, applyImport, importBase, events, dateTime, selectContractor, archiveView,
             lineComments, toggleArchive, receiptsDialog, receiptItem, receiptData, receiptInput, openReceipts, saveReceipt,

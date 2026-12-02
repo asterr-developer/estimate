@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -27,6 +28,60 @@ class ProposalTest extends TestCase
         $this->postJson($url.'/accept', ['name' => 'Анна'])->assertOk()->assertJsonPath('accepted_by', 'Анна');
         $this->postJson($url.'/accept', ['name' => 'Иван'])->assertOk()->assertJsonPath('accepted_by', 'Анна')
             ->assertJsonPath('snapshot.total', 19190);
+    }
+
+    public function test_client_choice_freezes_the_selected_variant_and_payment_schedule(): void
+    {
+        $this->actingAs(User::factory()->create());
+        $payload = [
+            'title' => 'Сайт', 'sender' => 'Студия', 'client' => 'Компания',
+            'discount' => 10, 'vat_mode' => 'added', 'vat_rate' => 20,
+            'payments' => [['label' => 'Аванс', 'percent' => 40], ['label' => 'Остаток', 'percent' => 60]],
+            'lines' => [
+                ['name' => 'Аналитика', 'quantity' => 1, 'price' => 500, 'optional' => true],
+                ['name' => 'Дизайн', 'quantity' => 2, 'price' => 1000],
+            ],
+        ];
+
+        $proposal = $this->postJson('/api/proposals', $payload)->assertCreated()
+            ->assertJsonPath('snapshot.total', 270000)
+            ->assertJsonPath('snapshot.base_option.total', 216000)
+            ->assertJsonPath('snapshot.base_option.payments.0.amount', 86400)->json();
+        $url = '/api/proposals/'.$proposal['token'];
+
+        $this->postJson($url.'/accept', ['name' => 'Анна'])->assertUnprocessable()
+            ->assertJsonValidationErrors('variant');
+        $this->postJson($url.'/accept', ['name' => 'Анна', 'variant' => 'base'])->assertOk()
+            ->assertJsonPath('snapshot.variant', 'base')
+            ->assertJsonPath('snapshot.total', 216000)
+            ->assertJsonPath('snapshot.payments.1.amount', 129600)
+            ->assertJsonPath('snapshot.lines.0.name', 'Дизайн')
+            ->assertJsonMissingPath('snapshot.base_option')
+            ->assertJsonMissingPath('snapshot._offered_variants')
+            ->assertJsonMissingPath('offered_variants');
+        $this->postJson($url.'/accept', ['name' => 'Иван', 'variant' => 'expanded'])->assertUnprocessable();
+        $this->getJson($url)->assertOk()->assertJsonPath('accepted_by', 'Анна')
+            ->assertJsonPath('snapshot.variant', 'base');
+        $this->getJson('/api/projects/'.$proposal['token'])->assertOk()
+            ->assertJsonPath('versions.0.offered_variants.base.total', 216000)
+            ->assertJsonPath('versions.0.offered_variants.expanded.total', 270000)
+            ->assertJsonPath('versions.0.snapshot.variant', 'base');
+    }
+
+    public function test_replacement_blocks_public_actions_on_previous_proposal(): void
+    {
+        $payload = [
+            'title' => 'Сайт', 'sender' => 'Студия', 'client' => 'Компания',
+            'discount' => 0, 'lines' => [['name' => 'Дизайн', 'quantity' => 1, 'price' => 100]],
+        ];
+        $original = $this->postJson('/api/proposals', $payload)->assertCreated()->json();
+        $revision = $this->postJson('/api/proposals', $payload + ['revision_of' => $original['id']])
+            ->assertCreated()->json();
+        $url = '/api/proposals/'.$original['token'];
+        $this->getJson($url)->assertOk()->assertJsonPath('replacement.token', $revision['token']);
+        $this->postJson($url.'/accept', ['name' => 'Анна'])->assertUnprocessable();
+        $this->postJson($url.'/changes', ['comment' => 'Комментарий'])->assertUnprocessable();
+        $this->postJson('/api/proposals/'.$revision['token'].'/accept', ['name' => 'Анна'])->assertOk();
     }
 
     public function test_invalid_line_cannot_be_issued(): void
