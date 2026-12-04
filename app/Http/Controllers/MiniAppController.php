@@ -126,8 +126,7 @@ class MiniAppController extends Controller
             'last_request_at' => $threads->max('updated_at'),
             'last_reminder_at' => (clone $deliveries)->where('d.status', 'sent')->max('d.created_at'),
             'last_reminder_status' => $lastAttempt?->status,
-            'reminders_configured' => (int) config('miniapp.owner_id') === (int) $user->id
-                && filled(config('miniapp.token')) && filled(config('miniapp.reminder_chat_id')),
+            'reminders_configured' => filled(config('miniapp.token')) && isset(\App\Support\ProposalReminders::ownerChats()['user:'.$user->id]),
         ])->header('Cache-Control', 'private, no-store');
     }
 

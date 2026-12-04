@@ -28,6 +28,10 @@ class ManagementTest extends TestCase
             ->assertJsonPath('summary.paid', 120000)->assertJsonPath('summary.schedule.0.remaining', 30000)
             ->assertJsonPath('summary.schedule.0.overdue', true)->json('rows.0');
         $this->postJson($path.'/receipts', $receipt)->assertOk()->assertJsonCount(1, 'rows');
+        $this->postJson($path.'/receipts', array_replace($receipt, ['amount' => 130000]))
+            ->assertUnprocessable()->assertJsonValidationErrors('amount');
+        $this->getJson($path.'/receipts')->assertOk()->assertJsonCount(1, 'rows')
+            ->assertJsonPath('summary.paid', 120000);
         $this->postJson($path.'/receipts', array_replace($receipt, ['request_id' => Str::uuid()->toString()]))
             ->assertUnprocessable()->assertJsonValidationErrors('amount');
 

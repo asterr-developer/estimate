@@ -41,4 +41,8 @@ return [
         ],
     ],
 
+    'yookassa_test' => [
+        'shop' => env('YOOKASSA_TEST_SHOP_ID'),
+        'key' => env('YOOKASSA_TEST_KEY'),
+    ],
 ];

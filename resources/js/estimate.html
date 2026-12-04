@@ -60,18 +60,15 @@
             <a href="#estimate-payments">НДС и платежи</a>
             <a href="#estimate-preview">Предпросмотр</a>
         </nav>
-        <router-link v-if="followUps.changes.length || followUps.expiring.length || followUps.stale.length || followUps.overdue.length"
+        <router-link v-if="taskCount"
                 class="editor-task-link" to="/today">
                 К задачам
-                <span class="editor-task-count">{{ followUps.changes.length + followUps.expiring.length + followUps.stale.length + followUps.overdue.length }}</span>
+                <span class="editor-task-count">{{ taskCount }}</span>
             </router-link>
         </div>
-        <details v-if="versions.get(draft.revision_of)?.revision_requested_at" class="panel revision-note">
-            <summary>Запрос правок к {{ proposalNumber(draft.revision_of) }}</summary>
-            <p v-if="versions.get(draft.revision_of).revision_comment">{{ versions.get(draft.revision_of).revision_comment }}</p>
-            <ul v-if="versions.get(draft.revision_of).line_feedback?.length">
-                <li v-for="note in versions.get(draft.revision_of).line_feedback" :key="note.index"><strong>{{ versions.get(draft.revision_of).snapshot.lines[note.index].name }}</strong> · {{ note.comment }}</li>
-            </ul>
+        <details v-if="draft.revision_context" class="panel revision-note" open>
+            <summary>Комментарии к {{ proposalNumber(draft.revision_of) }}</summary>
+            <p class="proposal-feedback-text">{{ draft.revision_context }}</p>
         </details>
         <div class="workspace">
             <form id="proposal-form" class="editor" @submit.prevent="openReview">
@@ -96,6 +93,7 @@
                     <div class="section-title positions-title">
                         <h2>Позиции</h2>
                         <div class="editor-actions">
+                            <button v-if="user" type="button" class="secondary" @click="openServiceSets">Наборы услуг</button>
                             <button v-if="catalogChoices.length" type="button" class="secondary" @click="openCatalog">Подобрать услуги</button>
                             <button type="button" class="secondary" @click="error = ''; importResult = null; importDialog.showModal()"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/></svg>Импорт CSV</button>
                             <button type="button" class="secondary add-action" :disabled="draft.lines.length >= 30" @click="addLine()"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Добавить позицию</button>
@@ -226,6 +224,54 @@
                     <router-link class="secondary" to="/telegram-inbox">Открыть обращения</router-link>
                 </div>
             </section>
+            <section class="panel integration-service" aria-labelledby="operations-heading">
+                <h2 id="operations-heading">Фоновые задачи и доставки</h2>
+                <template v-if="operations">
+                    <p>Планировщик · {{ operations.scheduler_active ? 'Работает' : 'Нет свежей отметки' }}<template v-if="operations.scheduler_checked_at"> · {{ dateTime(operations.scheduler_checked_at) }}</template></p>
+                    <p>Воркер · {{ operations.queue_sync ? 'Синхронный режим' : operations.worker_active ? 'Работает' : 'Нет свежей отметки' }}<template v-if="operations.worker_checked_at"> · {{ dateTime(operations.worker_checked_at) }}</template></p>
+                    <details v-for="[key, label] in [['mail', 'Почта'], ['telegram', 'Telegram']]" :key="key" class="change-request">
+                        <summary>{{ label }} · последние попытки</summary>
+                        <p v-if="!operations[key].length">Попыток пока нет.</p>
+                        <ul v-else class="feedback-lines">
+                            <li v-for="(attempt, index) in operations[key]" :key="index">
+                                {{ proposalNumber(attempt.proposal_id) }} · {{ deliveryLabels[attempt.status] || attempt.status }} · {{ dateTime(attempt.created_at) }}
+                            </li>
+                        </ul>
+                    </details>
+                    <p v-if="operations.mail.some(attempt => ['failed', 'unknown'].includes(attempt.status))">
+                        Повторную отправку можно запустить из «Предложений». Если доставка не подтверждена, сначала уточните, получил ли клиент письмо.
+                    </p>
+                </template>
+                <div class="editor-actions">
+                    <button class="secondary" type="button" :disabled="pending" @click="refreshOperations">Обновить статус</button>
+                    <router-link class="secondary" to="/history">Открыть предложения</router-link>
+                </div>
+            </section>
+            <section class="panel integration-service" aria-labelledby="payment-exceptions-heading">
+                <h2 id="payment-exceptions-heading">Платежи на сверку</h2>
+                <template v-if="paymentExceptions">
+                    <p v-if="!paymentExceptions.items.length">Тестовых платежей на сверку нет.</p>
+                    <div v-for="item in paymentExceptions.items" :key="item.id" class="record-row">
+                        <div>
+                            <strong>{{ proposalNumber(item.proposal_id) }} · {{ formatMoney(item.amount) }}</strong>
+                            <small>{{ paymentExceptionReasons[item.review_reason] || 'Нужна ручная проверка' }}</small>
+                        </div>
+                        <div class="editor-actions">
+                            <router-link class="secondary" :to="'/p/' + item.token">Открыть КП</router-link>
+                            <button v-if="paymentExceptions.sync_available" type="button" class="secondary" :disabled="pending" @click="recheckPaymentException(item)">Перепроверить</button>
+                        </div>
+                    </div>
+                    <div v-if="paymentExceptions.page > 1 || paymentExceptions.has_more" class="editor-actions">
+                        <button v-if="paymentExceptions.page > 1" type="button" class="secondary" :disabled="pending" @click="changePaymentExceptionPage(paymentExceptions.page - 1)">Назад</button>
+                        <button v-if="paymentExceptions.has_more" type="button" class="secondary" :disabled="pending" @click="changePaymentExceptionPage(paymentExceptions.page + 1)">Дальше</button>
+                    </div>
+                </template>
+            </section>
+            <section class="panel integration-service" aria-labelledby="bank-batch-heading">
+                <h2 id="bank-batch-heading">Банковская выписка</h2>
+                <p>Один файл для нескольких счетов. Подтвердите операции и этапы перед записью.</p>
+                <button type="button" class="secondary" @click="openBankBatch">Загрузить выписку</button>
+            </section>
             <section class="panel integration-service" aria-labelledby="erp-heading">
                 <h2 id="erp-heading">Экспорт в ERP</h2>
                 <p>Принятые сметы, позиции, суммы и НДС.</p>
@@ -331,11 +377,14 @@
                         <a class="secondary file-action" :href="xlsxUrl(item)" aria-label="Скачать Excel">Excel</a>
                     </div>
                     <div class="proposal-operations">
+                        <small v-if="item.email_status">{{ {queued:'Письмо в очереди', sending:'Письмо отправляется', sent:'Письмо передано почтовому серверу', failed:'Не удалось отправить письмо', unknown:'Доставка письма не подтверждена', cancelled:'Отправка отменена', logged:'Письмо записано в тестовый журнал'}[item.email_status] }}</small>
+                        <small v-if="item.first_viewed_at">Ссылка открыта {{ dateTime(item.first_viewed_at) }}</small>
                         <button v-if="item.next_action" type="button" class="primary" :disabled="pending" @click="nextProposalAction(item)">{{ {review_changes:'Посмотреть правки', check_payment:'Проверить оплату', additional_work:'Оформить допработы'}[item.next_action] }}</button>
                         <button v-if="item.next_action !== 'check_payment'" type="button" :class="item.next_action ? 'secondary' : 'primary'" :disabled="pending" @click="openReceipts(item)">Оплаты</button>
                         <details class="action-menu" @keydown.esc.stop="closeActionMenu($event.currentTarget)">
                             <summary class="secondary">Действия</summary>
                             <div class="action-menu-items" @click="closeActionMenu($event.currentTarget.parentElement)">
+                                <button v-if="user && !item.archived_at && ['pending', 'changes', 'accepted'].includes(item.status)" type="button" :disabled="pending" @click="openProposalEmail(item)">Отправить по почте</button>
                                 <button type="button" :disabled="pending" @click="duplicate(item)">Новая версия</button>
                                 <button v-if="!item.archived_at && ['pending', 'changes'].includes(item.status)" type="button" class="danger-action" :disabled="pending" @click="withdraw(item)">Отозвать</button>
                                 <button type="button" :disabled="pending" @click="toggleArchive(item)">{{ item.archived_at ? 'Восстановить' : 'В архив' }}</button>
@@ -473,10 +522,32 @@
     </template>
     <template v-else-if="page === '/today'">
         <header class="heading"><div><h1>Сегодня</h1><p>Сметы и черновики, которым нужно внимание.</p></div></header>
+        <section v-if="user && !loading" class="panel" aria-labelledby="insights-heading">
+            <div class="section-title"><h2 id="insights-heading">От выпуска до оплаты</h2></div>
+            <form class="editor-actions" @submit.prevent="loadInsights()">
+                <label>С <input v-model="insightsPeriod.from" type="date" required></label>
+                <label>По <input v-model="insightsPeriod.to" type="date" required></label>
+                <button class="secondary">Применить период</button>
+            </form>
+            <p v-if="insightsError" class="feedback error" role="alert">{{ insightsError }}</p>
+            <template v-if="insights">
+                <p>Выпущено редакций за период: <strong>{{ insights.issued }}</strong></p>
+                <dl class="receipt-totals">
+                    <div v-for="[key, label] in [['opened','Первое открытие'],['responded','Первый ответ'],['receipt','Регистрация первого поступления']]" :key="key">
+                        <dt>{{ label }}</dt>
+                        <dd>{{ insights.stages[key].count }} из {{ insights.issued }}</dd>
+                        <small>Медиана от выпуска · {{ durationLabel(insights.stages[key].median_minutes) }}</small>
+                    </div>
+                </dl>
+            </template>
+        </section>
         <p v-if="loading" class="loading-state" role="status">Загружаем рабочий список…</p>
         <div v-else class="today-grid">
             <section v-for="[kind, label] in todaySections" :key="kind" class="panel task-panel" :class="{ 'task-panel-empty': !followUps[kind].length }">
                 <div class="section-title"><h2>{{ label }}</h2><span class="task-count">{{ followUps[kind].length }}</span></div>
+                <label v-if="kind === 'contacts' && user" class="inline-check">
+                    <input type="checkbox" v-model="includeCompletedContacts"> Показать отложенные и завершённые
+                </label>
                 <div v-if="followUps[kind].length" class="task-list">
                 <article v-for="item in followUps[kind]" :key="item.taskKey || item.id" class="task-row">
                     <template v-if="kind === 'stale'">
@@ -484,10 +555,21 @@
                             <strong>{{ item.data.title || 'Без названия' }}</strong>
                             <small>{{ [item.data.client, 'Обновлён ' + draftUpdatedLabel(item.updated_at)].filter(Boolean).join(' · ') }}</small>
                         </div>
-                        <button class="secondary" type="button" @click="openDraft(item)">Открыть черновик</button>
+                        <button class="secondary" type="button" @click="openTaskDraft(item)">Открыть черновик</button>
                     </template>
                     <template v-else><router-link :to="'/p/' + item.token">{{ item.snapshot.title }}</router-link>
                         <small>{{ proposalNumber(item.id) }} · {{ item.snapshot.client }}<template v-if="kind === 'overdue'"> · {{ item.payment.label }}</template><template v-if="kind === 'expiring'"> · по {{ item.snapshot.valid_until.split('-').reverse().join('.') }}</template></small>
+                        <template v-if="kind === 'contacts'">
+                            <p>{{ item.email_status === 'failed' ? 'Письмо не отправлено' : item.first_viewed_at ? 'Ссылка открыта, ответа пока нет' : item.email_status === 'sent' ? 'Письмо отправлено, открытие не зафиксировано' : 'Отправка или открытие не зафиксированы' }}</p>
+                            <div class="editor-actions">
+                                <button class="secondary" type="button" :disabled="pending" @click="openProposalEmail(item)">Отправить письмо</button>
+                                <button v-if="item.contact_task?.state" class="secondary" type="button" :disabled="pending" @click="updateContactTask(item, 'open')">Вернуть в работу</button>
+                                <template v-else>
+                                    <button class="secondary" type="button" :disabled="pending" @click="updateContactTask(item, 'snoozed')">Отложить на сутки</button>
+                                    <button class="secondary" type="button" :disabled="pending" @click="updateContactTask(item, 'done')">Завершить</button>
+                                </template>
+                            </div>
+                        </template>
                                 <button v-if="kind === 'changes'" class="secondary" type="button" @click="duplicate(item)">Создать версию</button>
                                                 <template v-if="kind === 'overdue'">
                             <p class="late"><strong>{{ formatMoney(item.payment.remaining) }}</strong> · срок {{ item.payment.due_on.split('-').reverse().join('.') }}</p>
@@ -515,19 +597,34 @@
     <template v-else>
         <p v-if="loading" class="loading-state" role="status">Загружаем предложение…</p>
         <div v-else-if="shared" class="client-view">
+            <section v-if="paymentReturn" class="panel" role="status">
+                <strong>Тестовая оплата</strong>
+                <p>{{ { creating:'Платёж создаётся.', pending:'Ожидаем подтверждения провайдера.', recorded:'Провайдер подтвердил тестовый платёж.', refunded:'Тестовый платёж возвращён полностью.', partially_refunded:'Часть тестового платежа возвращена.', cancelled:'Тестовый платёж отменён.', review:'Подрядчик проверяет расхождение.', unavailable:'Статус сейчас недоступен. Обновите страницу позже.' }[paymentReturn] }}</p>
+            </section>
             <div class="client-toolbar"><a class="secondary" :href="xlsxUrl(shared) + (clientVariant === 'base' && shared.snapshot.base_option ? '?variant=base' : '')">Скачать Excel</a><a class="primary" :href="pdfUrl(shared) + (clientVariant === 'base' && shared.snapshot.base_option ? '?variant=base' : '')">Скачать смету в PDF</a></div>
             <header class="panel action-panel client-overview">
                 <h1>{{ shared.snapshot.title }}</h1>
-                <strong>Итого {{ formatMoney(shared.snapshot.total) }}</strong>
+                <strong>Итого {{ formatMoney(clientVariant === 'base' && shared.snapshot.base_option ? shared.snapshot.base_option.total : shared.snapshot.total) }}</strong>
                 <p v-if="shared.snapshot.valid_until">Действует до {{ shared.snapshot.valid_until.split('-').reverse().join('.') }}</p>
                 <p v-if="shared.snapshot.change_type === 'additional_work'">Дополнительные работы к {{ proposalNumber(shared.revision_of) }}</p>
                 <template v-else-if="shared.comparison">
                     <p>К {{ proposalNumber(shared.comparison.previous_id) }} · {{ shared.comparison.total_delta ? 'изменение суммы ' + formatMoney(shared.comparison.total_delta) : 'сумма без изменений' }}</p>
                     <p v-if="shared.comparison.dates_changed || shared.comparison.schedule_changed">{{ [shared.comparison.dates_changed && 'Изменились сроки работ', shared.comparison.schedule_changed && 'Изменился график оплаты'].filter(Boolean).join(' · ') }}</p>
                 </template>
+                <details v-if="shared.comparison?.line_changes?.length" class="change-request">
+                    <summary>Изменения по позициям ({{ shared.comparison.line_changes.length }})</summary>
+                    <ul class="feedback-lines">
+                        <li v-for="(change, index) in shared.comparison.line_changes" :key="index">
+                            <strong>{{ {added:'Добавлено', changed:'Изменено', removed:'Удалено'}[change.kind] }} · {{ (change.after ?? change.before).name }}</strong>
+                            <div v-for="side in ['before', 'after']" :key="side">
+                                <template v-if="change[side]">{{ side === 'before' ? 'Было' : 'Стало' }}: {{ change[side].quantity }} {{ change[side].unit }} × {{ formatMoney(change[side].price_cents ?? unitPrice(change[side])) }}{{ change[side].optional ? ' · Доп. позиция' : '' }}</template>
+                            </div>
+                        </li>
+                    </ul>
+                </details>
                 <nav v-if="!shared.replacement && ['pending', 'changes'].includes(shared.status)" aria-label="Ответ на предложение">
                     <a class="primary" href="#client-response">Сообщить о согласии</a>
-                    <a v-if="shared.status === 'pending'" class="secondary" href="#client-changes" @click="openClientChanges">Запросить правки</a>
+                    <a class="secondary" href="#client-changes" @click="openClientChanges">{{ shared.status === 'changes' ? 'Уточнить правки' : 'Запросить правки' }}</a>
                 </nav>
             </header>
             <div v-if="shared.replacement" class="panel action-panel revision-banner">
@@ -536,8 +633,27 @@
             </div>
             <fieldset v-if="shared.snapshot.base_option" class="panel variant-picker">
                 <legend>Вариант сметы</legend>
-                <label class="inline-check"><input v-model="clientVariant" type="radio" value="base"> Базовый · {{ formatMoney(shared.snapshot.base_option.total) }}</label>
-                <label class="inline-check"><input v-model="clientVariant" type="radio" value="expanded"> Расширенный · {{ formatMoney(shared.snapshot.total) }}</label>
+                <div class="variant-choices">
+                    <label class="inline-check variant-choice">
+                        <input v-model="clientVariant" type="radio" name="proposal-variant" value="base">
+                        <span><strong>Базовый</strong><small>Основные работы</small></span>
+                        <strong>{{ formatMoney(shared.snapshot.base_option.total) }}</strong>
+                    </label>
+                    <label class="inline-check variant-choice">
+                        <input v-model="clientVariant" type="radio" name="proposal-variant" value="expanded">
+                        <span><strong>Расширенный</strong><small>С дополнительными позициями</small></span>
+                        <strong>{{ formatMoney(shared.snapshot.total) }}</strong>
+                    </label>
+                </div>
+                <p class="variant-note">Разница в цене: {{ formatMoney(shared.snapshot.total - shared.snapshot.base_option.total) }}</p>
+                <details class="variant-extras">
+                    <summary>Дополнительные позиции</summary>
+                    <ul>
+                        <li v-for="(position, index) in shared.snapshot.lines.filter(line => line.optional)" :key="index">
+                            {{ position.name }} · {{ position.quantity }} {{ position.unit }}
+                        </li>
+                    </ul>
+                </details>
                 <small v-if="!clientVariant">Сейчас показан расширенный вариант. Выберите вариант перед согласованием.</small>
             </fieldset>
             <proposal-document :data="clientVariant === 'base' && shared.snapshot.base_option ? shared.snapshot.base_option : shared.snapshot" :number="proposalNumber(shared.id)"></proposal-document>
@@ -546,6 +662,22 @@
                     <h2>Предложение принято</h2>
                     <p v-if="shared.snapshot.variant"><strong>{{ shared.snapshot.variant === 'base' ? 'Базовый вариант' : 'Расширенный вариант' }}</strong></p>
                     <p>Отклик оставил(а) {{ shared.accepted_by }}. Подписание сметы стороны оформляют отдельно.</p>
+                    <section v-if="shared.payments" class="payment-reminder">
+                        <h3>Оплата</h3>
+                        <dl class="receipt-totals"><div><dt>Поступило</dt><dd>{{ formatMoney(shared.payments.paid) }}</dd></div><div><dt>Осталось</dt><dd>{{ formatMoney(shared.payments.remaining) }}</dd></div></dl>
+                        <p v-if="shared.payments.requires_reconciliation">В итог учтены поступления по предыдущим редакциям. Уточните у подрядчика, как они распределены по платежам.</p>
+                        <div v-for="(payment, index) in shared.payments.schedule" :key="index" class="record-row">
+                            <div><strong>{{ payment.label }}</strong>
+                                <small>{{ payment.due_on?.split('-').reverse().join('.') || 'Срок по условию' }} · {{ payment.overdue ? 'Просрочен' : payment.remaining ? 'К оплате' : 'Оплачен' }}</small>
+                                <small>Поступило {{ formatMoney(payment.paid) }} · Осталось {{ formatMoney(payment.remaining) }}</small>
+                            </div>
+                            <div v-if="payment.remaining && !shared.replacement && !shared.archived_at" class="actions">
+                                <a v-if="shared.snapshot.sender_details" class="secondary" :href="'/api/proposals/' + shared.token + '/payment-document/' + index">Реквизиты PDF</a>
+                                <a v-if="payment.checkout_url" class="primary" :href="payment.checkout_url" target="_blank" rel="noopener noreferrer">Перейти к оплате</a>
+                            </div>
+                        </div>
+                        <p v-if="shared.snapshot.sender_details" class="proposal-feedback-text"><strong>Реквизиты подрядчика</strong><br>{{ shared.snapshot.sender_details }}</p>
+                    </section>
                 </template>
                 <p v-else-if="shared.status === 'withdrawn'">Подрядчик отозвал это предложение.</p>
                 <p v-else-if="shared.expired">Срок действия этого предложения истёк.</p>
@@ -556,8 +688,15 @@
                 </form>
                 <p v-if="shared.revision_comment" class="client-comment"><strong>Запрос правок</strong><br>{{ shared.revision_comment }}</p>
                 <ul v-if="shared.line_feedback?.length" class="feedback-lines"><li v-for="note in shared.line_feedback" :key="note.index"><strong>{{ shared.snapshot.lines[note.index].name }}</strong> · {{ note.comment }}</li></ul>
-                <details v-if="!shared.replacement && shared.status === 'pending'" id="client-changes" class="change-request">
-                    <summary>Запросить правки</summary>
+                <div v-for="(entry, index) in shared.change_followups" :key="index" class="client-comment">
+                    <strong>Уточнение {{ index + 1 }}</strong>
+                    <p v-if="entry.comment" class="proposal-feedback-text">{{ entry.comment }}</p>
+                    <ul v-if="entry.positions?.length" class="feedback-lines">
+                        <li v-for="note in entry.positions" :key="note.index"><strong>{{ note.name || shared.snapshot.lines[note.index]?.name }}</strong> · {{ note.comment }}</li>
+                    </ul>
+                </div>
+                <details v-if="!shared.replacement && ['pending', 'changes'].includes(shared.status)" id="client-changes" class="change-request">
+                    <summary>{{ shared.status === 'changes' ? 'Уточнить правки' : 'Запросить правки' }}</summary>
                     <form class="dialog-fields" @submit.prevent="requestChanges">
                         <label>Общий комментарий<textarea v-model.trim="changeComment" maxlength="1500" rows="3"></textarea></label>
                         <details v-for="(position, index) in shared.snapshot.lines" :key="index" class="line-feedback">
@@ -595,16 +734,121 @@
         <button v-if="!register && !forgot" type="button" class="secondary" @click="forgot = true; error = ''">Забыли пароль?</button>
     </form>
 </dialog>
+<dialog ref="emailDialog" class="panel review-dialog" aria-labelledby="email-proposal-title">
+    <div class="section-title"><h2 id="email-proposal-title">Отправить предложение</h2><button type="button" class="secondary" :disabled="pending" @click="emailDialog.close()">Закрыть</button></div>
+    <p v-if="error" role="alert" class="feedback error">{{ error }}</p>
+    <form class="dialog-fields" @submit.prevent="sendProposalEmail">
+        <label>Почта клиента<input v-model.trim="emailRecipient" type="email" required maxlength="254" autocomplete="email"></label>
+        <button class="primary" :disabled="pending">Отправить ссылку</button>
+    </form>
+</dialog>
 <dialog ref="receiptsDialog" class="panel review-dialog" aria-labelledby="receipt-title">
     <div class="section-title"><h2 id="receipt-title">Оплаты {{ receiptItem ? proposalNumber(receiptItem.id) : '' }}</h2><button type="button" class="secondary" :disabled="pending" @click="receiptsDialog.close()">Закрыть</button></div>
     <p v-if="error" role="alert" class="feedback error">{{ error }}</p>
     <template v-if="receiptData">
+        <div v-if="user && receiptData.invoice_draft_available" class="editor-actions">
+            <button v-if="user && !receiptData.invoices.some(invoice => !invoice.cancelled_at)" type="button" class="primary" :disabled="pending" @click="issueInvoice">
+                Выпустить счёт · {{ formatMoney(receiptData.summary.remaining) }}
+            </button>
+            <a class="secondary" :href="'/api/proposals/' + receiptItem.token + '/invoice-draft'">Черновик счёта PDF</a>
+        </div>
         <dl class="receipt-totals"><div><dt>Поступило</dt><dd>{{ formatMoney(receiptData.summary.paid) }}</dd></div><div><dt>Остаток по смете</dt><dd>{{ formatMoney(receiptData.summary.remaining) }}</dd></div></dl>
         <div class="receipt-schedule"><table><thead><tr><th>Платёж</th><th>Срок</th><th>Остаток</th></tr></thead><tbody>
             <tr v-for="(payment, index) in receiptData.summary.schedule" :key="index">
                 <td>{{ payment.label }}<small v-if="payment.overdue" class="late">Просрочен по графику</small></td><td>{{ payment.due_on?.split('-').reverse().join('.') || 'По условию' }}</td><td>{{ formatMoney(payment.remaining) }}</td>
             </tr>
         </tbody></table></div>
+        <details v-if="receiptData.reconciliation?.editable && receiptData.reconciliation.previous" class="change-request" :open="receiptData.reconciliation.pending">
+            <summary>Распределение прежних поступлений</summary>
+            <p>Получено по предыдущим редакциям {{ formatMoney(receiptData.reconciliation.previous) }}. Укажите, сколько зачесть в каждый платёж.</p>
+            <form class="dialog-fields" @submit.prevent="saveReconciliation()">
+                <label v-for="(payment, index) in receiptData.summary.schedule" :key="index">{{ payment.label }}, ₽
+                    <input v-model.trim="allocationInputs[index]" inputmode="decimal" placeholder="0,00">
+                </label>
+                <div class="editor-actions">
+                    <button class="primary" :disabled="pending">Сохранить распределение</button>
+                    <button v-if="receiptData.reconciliation.allocations.length" type="button" class="secondary" :disabled="pending" @click="saveReconciliation(true)">Отменить распределение</button>
+                </div>
+            </form>
+            <ul v-if="receiptData.reconciliation.history.length">
+                <li v-for="(entry, index) in receiptData.reconciliation.history" :key="index">
+                    {{ dateTime(entry.created_at) }} · {{ entry.total ? formatMoney(entry.total) : 'Распределение отменено' }}
+                </li>
+            </ul>
+        </details>
+        <details v-if="receiptData.summary.checkout_available && receiptData.summary.remaining" class="change-request">
+            <summary>Ссылки на онлайн-оплату</summary>
+            <p>Укажите HTTPS-ссылку на текущий остаток платежа. Чтобы убрать ссылку, очистите поле и сохраните.</p>
+            <template v-for="(payment, index) in receiptData.summary.schedule" :key="index">
+                <form v-if="payment.remaining" class="dialog-fields" @submit.prevent="saveCheckoutLink(index, payment)">
+                    <label>{{ payment.label }} · {{ formatMoney(payment.remaining) }}<input v-model="checkoutInputs[index]" type="url" maxlength="2048" placeholder="https://"></label>
+                    <button class="secondary" :disabled="pending">Сохранить ссылку</button>
+                </form>
+            </template>
+        </details>
+        <details v-if="receiptData.provider_enabled || receiptData.provider_payments?.length" class="change-request">
+            <summary>Тестовая оплата через ЮKassa</summary>
+            <p>Проверка интеграции. Тестовые операции не влияют на остаток по смете.</p>
+            <div v-if="receiptData.provider_enabled && receiptData.summary.checkout_available" class="editor-actions">
+                <template v-for="(payment, index) in receiptData.summary.schedule" :key="index">
+                    <button v-if="payment.remaining" type="button" class="secondary" :disabled="pending"
+                        @click="createProviderPayment(index, payment)">Тестовый платёж · {{ payment.label }}</button>
+                </template>
+            </div>
+            <div v-for="item in receiptData.provider_payments" :key="item.id" class="record-row">
+                <div><strong>{{ formatMoney(item.amount) }}</strong>
+                    <small>{{ {pending:'Ожидает подтверждения', recorded:'Тестовый платёж подтверждён', cancelled:'Отменён', review:'Нужна сверка'}[item.status] }}</small>
+                    <small v-if="item.review_reason">{{ {provider_mismatch:'Данные ЮKassa отличаются от ожидаемых', stale_proposal:'Редакция больше недоступна для оплаты', changed_balance:'Остаток по этапу изменился'}[item.review_reason] }}</small>
+                    <small v-if="item.refunded_amount">Возвращено {{ formatMoney(item.refunded_amount) }}</small>
+                </div>
+                <div class="editor-actions">
+                    <a v-if="item.status === 'pending'" :href="item.confirmation_url" class="secondary" target="_blank" rel="noopener noreferrer">Страница оплаты</a>
+                    <button v-if="receiptData.provider_enabled && ['pending','review','recorded'].includes(item.status) && Number(item.refunded_amount) < Number(item.amount)" type="button" class="secondary" :disabled="pending" @click="syncProviderPayment(item)">Сверить статус</button>
+                </div>
+            </div>
+        </details>
+        <details v-if="receiptData.invoices.length" class="change-request" open>
+            <summary>Выставленные счета</summary>
+            <div v-for="invoice in receiptData.invoices" :key="invoice.id" class="record-row">
+                <div><strong>{{ invoice.number }} · {{ formatMoney(invoice.amount) }}</strong>
+                    <small>{{ invoice.issued_on.split('-').reverse().join('.') }}<template v-if="invoice.cancelled_at"> · Отменён</template><template v-else-if="invoice.shared_at"> · Ссылка выдана</template></small>
+                </div>
+                <div class="editor-actions">
+                    <a class="secondary" :href="'/api/proposals/' + receiptItem.token + '/invoices/' + invoice.id">Скачать PDF</a>
+                    <button v-if="!invoice.cancelled_at && receiptData.invoice_share_available" type="button" class="secondary" :disabled="pending" @click="shareInvoice(invoice)">{{ invoice.shared_at ? 'Обновить ссылку' : 'Выдать клиенту' }}</button>
+                    <button v-if="invoice.shared_at && !invoice.cancelled_at" type="button" class="secondary" :disabled="pending" @click="revokeInvoiceShare(invoice)">Отозвать ссылку</button>
+                    <button v-if="!invoice.cancelled_at" type="button" class="secondary" :disabled="pending" @click="cancelInvoice(invoice)">Отменить счёт</button>
+                </div>
+            </div>
+        </details>
+        <div v-if="invoiceShare" class="dialog-fields">
+            <label>Ссылка на счёт<input :value="invoiceShare.url" readonly data-invoice-share @focus="$event.target.select()"></label>
+            <button type="button" class="secondary" @click="copyInvoiceLink">{{ invoiceShare.copied ? 'Скопировано' : 'Скопировать ссылку' }}</button>
+        </div>
+        <details v-if="user && receiptData.summary.checkout_available" class="change-request">
+            <summary>Импорт банковской выписки</summary>
+            <p>CSV в UTF-8. Заголовок <code>id;date;amount;invoice</code>. Дата в формате ГГГГ-ММ-ДД. Номер счёта можно оставить пустым и выбрать платёж вручную.</p>
+            <form class="dialog-fields" @submit.prevent="inspectBankReceipts">
+                <label>Файл CSV<input :key="bankFileGeneration" type="file" accept=".csv,text/csv" required @change="resetBankFile($event.target.files[0] ?? null)"></label>
+                <button class="secondary" :disabled="pending || !bankFile">Предпросмотр</button>
+            </form>
+            <form v-if="bankPreview" class="dialog-fields" @submit.prevent="applyBankReceipts">
+                <p v-if="!bankPreview.rows.length">В файле нет операций.</p>
+                <div v-for="entry in bankPreview.rows" :key="entry.line" class="record-row">
+                    <div><strong>Строка {{ entry.line }} · {{ entry.id }}</strong>
+                        <small>{{ entry.date }} · {{ entry.amount ? formatMoney(entry.amount) : 'Сумма неизвестна' }} · {{ entry.status === 'ready' && !entry.invoice ? 'Укажите платёж вручную' : bankLabels[entry.status] }}</small>
+                        <small v-if="entry.invoice">{{ entry.invoice }}</small>
+                    </div>
+                    <label v-if="entry.status === 'ready'">Платёж по графику
+                        <select v-model="bankStages[entry.line]">
+                            <option value="">Не импортировать</option>
+                            <option v-for="(payment, index) in receiptData.summary.schedule" :key="index" :value="index" :disabled="!payment.remaining">{{ payment.label }} · {{ formatMoney(payment.remaining) }}</option>
+                        </select>
+                    </label>
+                </div>
+                <button v-if="bankPreview.rows.length" class="primary" :disabled="pending || !Object.values(bankStages).some(index => index !== '')">Записать выбранные</button>
+            </form>
+        </details>
         <form v-if="receiptData.summary.remaining > 0" class="fields" @submit.prevent="saveReceipt">
             <label>К какому платежу<select v-model="receiptInput.index" required><option :value="-1" disabled>Выберите платёж</option><option v-for="(payment, index) in receiptData.summary.schedule" :key="index" :value="index" :disabled="!payment.remaining">{{ payment.label }}</option></select></label>
             <label>Сумма, ₽<input v-model.trim="receiptInput.amount" inputmode="decimal" maxlength="24" required></label>
@@ -620,6 +864,34 @@
         </div>
     </template>
 </dialog>
+<dialog ref="batchDialog" class="panel review-dialog" aria-labelledby="batch-title">
+    <div class="section-title"><h2 id="batch-title">Сверка банковской выписки</h2><button type="button" class="secondary" :disabled="pending" @click="batchDialog.close()">Закрыть</button></div>
+    <p>CSV в UTF-8. Заголовок <code>id;date;amount;invoice</code>. Укажите номер счёта для автоматического поиска КП.</p>
+    <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
+    <p v-if="batchResult !== null" role="status">Записано операций: {{ batchResult }}</p>
+    <form class="dialog-fields" @submit.prevent="inspectBankBatch">
+        <label>Файл выписки<input type="file" accept=".csv,text/csv" required @change="setBatchFile($event.target.files[0])"></label>
+        <button class="secondary" :disabled="pending || !batchFile">Предпросмотр</button>
+    </form>
+    <form v-if="batchPreview" class="dialog-fields" @submit.prevent="applyBankBatch">
+        <p v-if="!batchPreview.rows.length">В файле нет операций.</p>
+        <div v-for="entry in batchPreview.rows" :key="entry.line" class="record-row">
+            <div>
+                <strong>Строка {{ entry.line }} · {{ entry.amount ? formatMoney(entry.amount) : 'Сумма неизвестна' }}</strong>
+                <small>{{ [entry.id, entry.date, entry.invoice].filter(Boolean).join(' · ') }}</small>
+                <small v-if="entry.proposal">КП {{ proposalNumber(entry.proposal.number) }} · {{ entry.proposal.title }}</small>
+                <small v-if="entry.status !== 'ready'">{{ {missing_invoice:'Укажите номер счёта или импортируйте в нужном КП',other_invoice:'Актуальный счёт не найден',needs_review:'Проверьте график и остаток в КП'}[entry.status] || bankLabels[entry.status] }}</small>
+            </div>
+            <label v-if="entry.status === 'ready'">Этап оплаты
+                <select v-model="batchStages[entry.line]">
+                    <option value="">Не импортировать</option>
+                    <option v-for="payment in entry.schedule" :key="payment.index" :value="payment.index">{{ payment.label }} · {{ formatMoney(payment.remaining) }}</option>
+                </select>
+            </label>
+        </div>
+        <button v-if="batchPreview.rows.length" class="primary" :disabled="pending || !Object.values(batchStages).some(index => index !== '')">Записать выбранные</button>
+    </form>
+</dialog>
 <dialog ref="importDialog" class="panel review-dialog" aria-labelledby="import-title">
     <div class="section-title"><h2 id="import-title">Импорт позиций из CSV</h2><button type="button" class="secondary" @click="importDialog.close()">Закрыть</button></div>
     <p v-if="error" role="alert" class="feedback error">{{ error }}</p>
@@ -633,6 +905,25 @@
         <p v-if="importBase + importResult.lines.length > 30" class="field-hint">После импорта получится больше 30 позиций.</p>
         <button type="button" class="primary" :disabled="pending || importResult.errors.length > 0 || !importResult.lines.length || importBase + importResult.lines.length > 30" @click="applyImport">Добавить позиции</button>
     </template>
+</dialog>
+<dialog ref="serviceSetDialog" class="panel review-dialog" aria-labelledby="service-sets-title">
+    <div class="section-title"><h2 id="service-sets-title">Наборы услуг</h2><button type="button" class="secondary" @click="serviceSetDialog.close()">Закрыть</button></div>
+    <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
+    <div v-for="item in records.service_sets" :key="item.id" class="record-row">
+        <div><strong>{{ item.data.name }}</strong><small>{{ item.data.lines.map(line => line.name).join(' · ') }}</small></div>
+        <div class="editor-actions">
+            <button type="button" class="secondary" :disabled="pending" @click="applyServiceSet(item)">Добавить в смету</button>
+            <button type="button" class="secondary" :disabled="pending" @click="removeRecord('service_sets', item)">Удалить</button>
+        </div>
+    </div>
+    <form v-if="draft.lines.some(line => line.name.trim())" class="dialog-fields" @submit.prevent="saveServiceSet">
+        <label>Название нового набора<input v-model.trim="serviceSetName" maxlength="100" required></label>
+        <label v-for="row in draft.lines.filter(line => line.name.trim())" :key="row.id" class="inline-check">
+            <input type="checkbox" v-model="serviceSetSelection" :value="row.id"> {{ row.name }}
+        </label>
+        <button class="primary" :disabled="pending || !serviceSetSelection.length">Сохранить выбранные позиции</button>
+    </form>
+    <p v-else-if="!records.service_sets.length">Заполните хотя бы одну позицию, чтобы сохранить набор.</p>
 </dialog>
 <dialog ref="templateDialog" class="panel workspace-dialog" aria-labelledby="template-title">
     <div class="section-title"><h2 id="template-title">Новый шаблон</h2><button type="button" class="secondary" @click="templateDialog.close()">Закрыть</button></div>

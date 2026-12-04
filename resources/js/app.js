@@ -63,12 +63,126 @@ createApp({
         const catalog = ref([]);
         const user = ref(null);
         const sessionReady = ref(false);
-        const emptyRecords = () => ({ clients: [], services: [], drafts: [], templates: [], contractors: [] });
+        const emptyRecords = () => ({ clients: [], services: [], drafts: [], templates: [], contractors: [], service_sets: [] });
         const records = ref(emptyRecords());
         const telegramInbox = ref([]);
         const telegramReplies = ref({});
 
         const telegramStatus = ref(null);
+        const operations = ref(null);
+        const insights = ref(null);
+        const insightsPeriod = ref({ from: '', to: '' });
+        const insightsError = ref('');
+        let insightsRequest = 0;
+        async function loadInsights(signal) {
+            const request = ++insightsRequest;
+            insightsError.value = '';
+            const params = new URLSearchParams(Object.entries(insightsPeriod.value).filter(([, value]) => value));
+            try {
+                const report = await api('/proposal-insights?' + params, undefined, signal);
+                if (signal?.aborted || request !== insightsRequest || page.value !== '/today') return;
+                insights.value = report;
+                insightsPeriod.value = { from: report.from, to: report.to };
+            } catch (failure) {
+                if (!signal?.aborted && request === insightsRequest && page.value === '/today') {
+                    insightsError.value = failure.message;
+                    insights.value = null;
+                }
+            }
+        }
+        const durationLabel = minutes => minutes === null ? '—' : minutes < 60 ? minutes + ' мин'
+            : minutes < 1440 ? Math.floor(minutes / 60) + ' ч ' + minutes % 60 + ' мин'
+                : Math.floor(minutes / 1440) + ' д ' + Math.floor(minutes % 1440 / 60) + ' ч';
+
+        const batchDialog = ref(null);
+        const batchFile = ref(null);
+        const batchPreview = ref(null);
+        const batchStages = ref({});
+        const batchResult = ref(null);
+        function openBankBatch() {
+            setBatchFile(null);
+            batchDialog.value.showModal();
+            const fileInput = batchDialog.value.querySelector('input[type=file]');
+            if (fileInput) fileInput.value = '';
+        }
+        function setBatchFile(file) {
+            batchFile.value = file ?? null;
+            batchPreview.value = null;
+            batchStages.value = {};
+            batchResult.value = null;
+        }
+        function inspectBankBatch() {
+            return send(async () => {
+                const form = new FormData();
+                form.append('file', batchFile.value);
+                batchPreview.value = await api('/bank-receipts/inspect', form);
+                batchStages.value = {};
+            });
+        }
+        function applyBankBatch() {
+            return send(async () => {
+                const selection = Object.entries(batchStages.value).filter(([, index]) => index !== '')
+                    .map(([line, payment_index]) => ({ line: Number(line), payment_index: Number(payment_index) }));
+                const form = new FormData();
+                form.append('file', batchFile.value);
+                form.append('checksum', batchPreview.value.checksum);
+                form.append('selection', JSON.stringify(selection));
+                const result = await api('/bank-receipts/apply', form);
+                const refreshed = new FormData();
+                refreshed.append('file', batchFile.value);
+                batchPreview.value = await api('/bank-receipts/inspect', refreshed);
+                batchResult.value = result.recorded;
+                batchStages.value = {};
+            });
+        }
+        const paymentExceptions = ref(null);
+        const paymentExceptionReasons = {
+            provider_mismatch: 'Данные ЮKassa отличаются от ожидаемых',
+            stale_proposal: 'Редакция больше недоступна для оплаты',
+            changed_balance: 'Остаток по этапу изменился',
+        };
+        async function loadPaymentExceptions(pageNumber = 1, signal) {
+            paymentExceptions.value = await api('/payment-exceptions?page=' + pageNumber, undefined, signal);
+        }
+
+        function changePaymentExceptionPage(pageNumber) {
+            return send(() => loadPaymentExceptions(pageNumber));
+        }
+
+        function recheckPaymentException(attempt) {
+            return send(async () => {
+                await api('/proposals/' + attempt.token + '/provider-payments/' + attempt.id + '/sync', {});
+                await loadPaymentExceptions(paymentExceptions.value.page);
+                if (!paymentExceptions.value.items.length && paymentExceptions.value.page > 1) {
+                    await loadPaymentExceptions(paymentExceptions.value.page - 1);
+                }
+            });
+        }
+        const paymentReturn = ref(null);
+        const deliveryLabels = {
+            queued: 'В очереди', logged: 'В тестовом журнале', sent: 'Передано сервису доставки',
+            failed: 'Сбой', sending: 'Отправляется', unknown: 'Доставка не подтверждена', claimed: 'Обрабатывается', cancelled: 'Отменено',
+        };
+        function refreshOperations() {
+            return send(async () => { operations.value = await api('/estimate-operations'); });
+        }
+
+        async function followPaymentReturn(endpoint, attempt, signal) {
+            const path = endpoint + '/provider-payments/' + encodeURIComponent(attempt);
+            paymentReturn.value = 'pending';
+            for (let check = 0; check < 5 && !signal.aborted; check++) {
+                try {
+                    const result = await api(path, undefined, signal);
+                    if (signal.aborted) return;
+                    paymentReturn.value = result.status;
+                    if (!['creating', 'pending'].includes(result.status)) return;
+                } catch {
+                    if (!signal.aborted) paymentReturn.value = 'unavailable';
+                    return;
+                }
+                if (check < 4) await new Promise(resolve => setTimeout(resolve, 3000));
+            }
+        }
         const exchange = ref({ telegram: {} });
         async function trackExchange(key, operation, signal) {
             exchange.value[key] = { ...exchange.value[key], busy: true };
@@ -111,6 +225,35 @@ createApp({
         const resetForm = ref({ email: String(route.query.email ?? ''), password: '', password_confirmation: '' });
         const templateName = ref('');
         const templateDialog = ref(null);
+        const serviceSetDialog = ref(null);
+        const serviceSetName = ref('');
+        const serviceSetSelection = ref([]);
+        function openServiceSets() {
+            serviceSetSelection.value = draft.value.lines.filter(item => item.name.trim()).map(item => item.id);
+            serviceSetDialog.value.showModal();
+        }
+        function saveServiceSet() {
+            return send(async () => {
+                const lines = draft.value.lines.filter(item => serviceSetSelection.value.includes(item.id))
+                    .map(({ name, quantity, unit, price, cost, optional }) => ({ name, quantity, unit, price, cost, optional: Boolean(optional) }));
+                const row = await api('/workspace/service_sets', { name: serviceSetName.value, lines });
+                records.value.service_sets.unshift(row);
+                serviceSetName.value = '';
+                notice.value = 'Набор услуг сохранён.';
+            });
+        }
+        function applyServiceSet(item) {
+            const [first] = draft.value.lines;
+            const empty = draft.value.lines.length === 1 && !first.name.trim() && !toCents(first.price) && !first.cost
+                && Number(first.quantity) === 1 && first.unit === 'шт.' && !first.stage && !first.optional;
+            const rows = empty ? [] : draft.value.lines;
+            if (rows.length + item.data.lines.length > 30) {
+                error.value = 'В смете может быть до 30 позиций.';
+                return;
+            }
+            draft.value.lines = [...rows, ...item.data.lines.map(data => ({ ...line(data.name, data.price), ...data }))];
+            serviceSetDialog.value.close();
+        }
         const activeClient = ref(null);
         const clientCard = computed(() => records.value.clients.find(row => row.id === activeClient.value));
         const clientProposals = computed(() => history.value.filter(row => row.client_record_id === activeClient.value));
@@ -119,8 +262,148 @@ createApp({
         const lineComments = ref({});
         const archiveView = ref(false);
         const receiptsDialog = ref(null);
+        const emailDialog = ref(null);
+        const emailRecipient = ref('');
+        const emailItem = ref(null);
+        const checkoutInputs = ref({});
+        function openProposalEmail(item) {
+            emailItem.value = item;
+            emailRecipient.value = '';
+            emailDialog.value.showModal();
+        }
+        function sendProposalEmail() {
+            return send(async () => {
+                await api('/proposals/' + emailItem.value.token + '/email', { email: emailRecipient.value });
+                emailItem.value.email_status = 'queued';
+                emailItem.value.contact_task = null;
+                emailDialog.value.close();
+                notice.value = 'Письмо поставлено в очередь.';
+            });
+        }
+        function saveCheckoutLink(index, payment) {
+            return send(async () => {
+                const url = checkoutInputs.value[index]?.trim() || null;
+                const endpoint = '/proposals/' + receiptItem.value.token;
+                await api(endpoint + '/payment-links/' + index, { url, remaining: payment.remaining });
+                refreshReceiptData(await api(endpoint + '/receipts'));
+            });
+        }
         const receiptItem = ref(null);
         const receiptData = ref(null);
+        const invoiceRequests = new Map();
+        const invoiceShare = ref(null);
+        async function copyInvoiceLink() {
+            try {
+                await navigator.clipboard.writeText(invoiceShare.value.url);
+                invoiceShare.value.copied = true;
+            } catch {
+                const input = receiptsDialog.value.querySelector('[data-invoice-share]');
+                input?.focus();
+                input?.select();
+            }
+        }
+        function shareInvoice(invoice) {
+            if (invoice.shared_at && !window.confirm('Создать новую ссылку? Предыдущая перестанет открываться.')) return;
+            return send(async () => {
+                const endpoint = '/proposals/' + receiptItem.value.token;
+                const result = await api(endpoint + '/invoices/' + invoice.id + '/share', {});
+                invoiceShare.value = { id: invoice.id, url: new URL(result.url, location.origin).href, copied: false };
+                invoice.shared_at = new Date().toISOString();
+            });
+        }
+        function revokeInvoiceShare(invoice) {
+            if (!window.confirm('Отозвать ссылку на счёт ' + invoice.number + '?')) return;
+            return send(async () => {
+                await api('/proposals/' + receiptItem.value.token + '/invoices/' + invoice.id + '/share', undefined, undefined, 'DELETE');
+                invoice.shared_at = null;
+                if (invoiceShare.value?.id === invoice.id) invoiceShare.value = null;
+            });
+        }
+        const bankFile = ref(null);
+        const bankFileGeneration = ref(0);
+        const bankPreview = ref(null);
+        const bankStages = ref({});
+        const bankLabels = { ready: 'Доступно для импорта', invalid: 'Проверьте поля', duplicate: 'Повтор операции', other_invoice: 'Другой или отменённый счёт' };
+        function resetBankFile(file = null) {
+            bankFile.value = file;
+            if (!file) bankFileGeneration.value++;
+            bankPreview.value = null;
+            bankStages.value = {};
+        }
+        function inspectBankReceipts() {
+            return send(async () => {
+                const form = new FormData();
+                form.append('file', bankFile.value);
+                bankPreview.value = await api('/proposals/' + receiptItem.value.token + '/bank-receipts/inspect', form);
+                bankStages.value = {};
+            });
+        }
+        function applyBankReceipts() {
+            return send(async () => {
+                const selection = Object.entries(bankStages.value).filter(([, index]) => index !== '')
+                    .map(([line, payment_index]) => ({ line: Number(line), payment_index: Number(payment_index) }));
+                const form = new FormData();
+                form.append('file', bankFile.value);
+                form.append('checksum', bankPreview.value.checksum);
+                form.append('selection', JSON.stringify(selection));
+                refreshReceiptData(await api('/proposals/' + receiptItem.value.token + '/bank-receipts/apply', form));
+                resetBankFile();
+                notice.value = 'Поступления из выписки сохранены.';
+            });
+        }
+        function issueInvoice() {
+            return send(async () => {
+                const item = receiptItem.value;
+                const remaining = receiptData.value.summary.remaining;
+                const key = item.id + ':' + remaining;
+                const requestId = invoiceRequests.get(key) ?? crypto.randomUUID();
+                invoiceRequests.set(key, requestId);
+                refreshReceiptData(await api('/proposals/' + item.token + '/invoices', { request_id: requestId, remaining }));
+                invoiceRequests.delete(key);
+            });
+        }
+        function cancelInvoice(invoice) {
+            if (!window.confirm('Отменить счёт ' + invoice.number + '? Файл останется в истории.')) return;
+            return send(async () => {
+                refreshReceiptData(await api('/proposals/' + receiptItem.value.token + '/invoices/' + invoice.id + '/cancel', {}));
+                if (invoiceShare.value?.id === invoice.id) invoiceShare.value = null;
+            });
+        }
+        const allocationInputs = ref([]);
+        const providerRequests = new Map();
+        function createProviderPayment(index, payment) {
+            return send(async () => {
+                const key = receiptItem.value.id + ':' + index + ':' + payment.remaining;
+                const requestId = providerRequests.get(key) ?? crypto.randomUUID();
+                providerRequests.set(key, requestId);
+                const result = await api('/proposals/' + receiptItem.value.token + '/provider-payments/' + index, {
+                    request_id: requestId, remaining: payment.remaining,
+                });
+                providerRequests.delete(key);
+                refreshReceiptData(result);
+            });
+        }
+        function syncProviderPayment(item) {
+            return send(async () => {
+                refreshReceiptData(await api('/proposals/' + receiptItem.value.token + '/provider-payments/' + item.id + '/sync', {}));
+            });
+        }
+        const includeCompletedContacts = ref(false);
+        function updateContactTask(item, state) {
+            return send(async () => {
+                const result = await api('/proposals/' + item.token + '/contact-task', { state });
+                item.contact_task = result.contact_task;
+            });
+        }
+        function saveReconciliation(cancel = false) {
+            return send(async () => {
+                const allocations = cancel ? [] : allocationInputs.value.map(value => value === '' ? 0 : toCents(value, 40_000_000_000_000));
+                if (allocations.some(value => value === null)) throw Error('Укажите суммы в рублях и копейках.');
+                refreshReceiptData(await api('/proposals/' + receiptItem.value.token + '/reconciliation', {
+                    allocations, request_id: crypto.randomUUID(),
+                }));
+            });
+        }
         const receiptInput = ref({});
         const moscowDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' });
         const draftUpdatedDay = value => {
@@ -128,33 +411,35 @@ createApp({
             const date = new Date(value.replace(' ', 'T').replace(/^(\d{4}-\d{2}-\d{2}T[\d:.]+)$/, '$1Z'));
             return Number.isNaN(date.getTime()) ? null : moscowDay.format(date);
         };
-        const followUps = computed(() => {
-            const today = moscowDay.format(new Date());
-            const horizon = new Date(today + 'T00:00:00Z');
-            horizon.setUTCDate(horizon.getUTCDate() + 3);
-            const stale = new Date(today + 'T00:00:00Z');
-            stale.setUTCDate(stale.getUTCDate() - 7);
-            const staleDay = stale.toISOString().slice(0, 10);
-            return {
-                changes: history.value.filter(item => !item.archived_at && item.status === 'changes'
-                    && !history.value.some(version => version.revision_of === item.id && !['withdrawn', 'expired'].includes(version.status))),
-                expiring: history.value.filter(item => !item.archived_at && ['pending', 'changes'].includes(item.status) && item.snapshot.valid_until
-                    && item.snapshot.valid_until >= today && item.snapshot.valid_until <= horizon.toISOString().slice(0, 10))
-                    .sort((a, b) => a.snapshot.valid_until.localeCompare(b.snapshot.valid_until)),
-                stale: records.value.drafts.filter(item => {
-                    const updatedDay = draftUpdatedDay(item.updated_at);
-                    return updatedDay && updatedDay <= staleDay;
-                }).sort((a, b) => a.updated_at.localeCompare(b.updated_at)),
-                overdue: history.value.filter(item => !item.archived_at && item.status === 'accepted')
-                    .flatMap(item => (item.payment_summary?.schedule ?? [])
-                        .flatMap((payment, index) => payment.overdue ? [{ ...item, payment, taskKey: item.id + ':' + index }] : []))
-                    .sort((a, b) => a.payment.due_on.localeCompare(b.payment.due_on)),
-            };
-        });
+        const emptyTasks = () => ({ changes: [], expiring: [], stale: [], overdue: [], contacts: [] });
+        const taskFeed = ref(emptyTasks());
+        const taskCounts = ref({ changes: 0, expiring: 0, stale: 0, overdue: 0 });
+        const taskCount = computed(() => Object.values(taskCounts.value).reduce((total, count) => total + count, 0));
+        let taskRequest = 0;
+        async function loadTasks(countsOnly, signal) {
+            const request = ++taskRequest;
+            const data = await api('/proposal-tasks' + (countsOnly ? '?counts=1' : ''), undefined, signal);
+            if (request !== taskRequest || signal?.aborted || page.value !== (countsOnly ? '/' : '/today')) return;
+            if (countsOnly) taskCounts.value = data;
+            else taskFeed.value = data;
+        }
+        function refreshTaskFeed() {
+            if (page.value === '/' || page.value === '/today') void loadTasks(page.value === '/').catch(() => {});
+        }
+        const followUps = computed(() => ({
+            ...taskFeed.value,
+            contacts: user.value ? taskFeed.value.contacts.filter(item => {
+                const task = item.contact_task;
+                const deferred = task?.state === 'snoozed' && new Date(task.until.replace(' ', 'T') + 'Z') > new Date();
+                return !['queued', 'sending'].includes(item.email_status)
+                    && (includeCompletedContacts.value || (task?.state !== 'done' && !deferred));
+            }) : [],
+        }));
         const todaySections = computed(() => [
             ['changes', 'Запрошены правки'],
             ['overdue', 'Просроченные платежи'],
             ['expiring', 'Истекают за 3 дня'],
+            ['contacts', 'Связаться с клиентом'],
             ['stale', 'Черновики без правок 7+ дней'],
         ].sort(([first], [second]) =>
             Number(Boolean(followUps.value[second].length)) - Number(Boolean(followUps.value[first].length))));
@@ -274,7 +559,8 @@ createApp({
                 await loadWorkspace();
                 openLinkedDraft();
                 if (page.value === '/history') await loadProposalList();
-                if (['/workspace', '/today', '/telegram-inbox'].includes(page.value)) history.value = await api('/proposals');
+                if (['/workspace', '/telegram-inbox'].includes(page.value)) history.value = await api('/proposals');
+                if (page.value === '/today' || page.value === '/') await loadTasks(page.value === '/');
                 if (page.value === '/telegram-inbox') await loadTelegramInbox();
             });
         }
@@ -299,6 +585,10 @@ createApp({
                 user.value = null;
                 records.value = emptyRecords();
                 history.value = [];
+                taskRequest++;
+                taskFeed.value = emptyTasks();
+                taskCounts.value = { changes: 0, expiring: 0, stale: 0, overdue: 0 };
+                refreshTaskFeed();
                 listRequest?.abort();
                 proposalList.value = { items: [], has_next: false };
                 proposalDetails.value = {};
@@ -342,10 +632,15 @@ createApp({
                     draftVersion.value = row.version;
                     records.value.drafts = [row, ...records.value.drafts.filter(item => item.id !== row.id)];
                     savedDraftSnapshot.value = snapshot;
+                    refreshTaskFeed();
                 } finally {
                     savingDraft.value = false;
                 }
             });
+        }
+
+        function openTaskDraft(item) {
+            return send(async () => openDraft(await api('/workspace/drafts/' + item.id)));
         }
 
         function openDraft(item) {
@@ -578,7 +873,14 @@ createApp({
             }
             const internalCosts = item.internal_costs ?? {};
             const { subtotal, total, discount_amount, advance, balance, vat_base, vat_amount, valid_until, lines, payments, change_type, variant, base_option, ...fields } = item.snapshot;
-            draft.value = { ...terms, stages: [], ...fields, revision_of: item.id, change_type: changeType,
+            const feedback = [item, ...(item.change_followups ?? [])].flatMap(entry => [
+                entry.revision_comment ?? entry.comment,
+                ...(entry.line_feedback ?? entry.positions ?? []).map(note => {
+                    const name = note.name ?? lines[note.index]?.name;
+                    return name ? name + ': ' + note.comment : note.comment;
+                }),
+            ]).filter(Boolean).join('\n').slice(0, 12000);
+            draft.value = { ...terms, stages: [], ...fields, revision_context: additional ? '' : feedback, revision_of: item.id, change_type: changeType,
                 client_record_id: records.value.clients.some(row => row.id === item.client_record_id) ? item.client_record_id : null,
                 ...(additional ? { stages: [], starts_on: '', ends_on: '', notes: '' } : {}),
                 payments: additional ? [] : (payments ?? []).map(({ label, percent, due_on }) => ({ label, percent, due_on, id: nextId++ })),
@@ -611,6 +913,11 @@ createApp({
                 }
             });
             shared.value = null;
+            paymentReturn.value = null;
+            operations.value = null;
+            insights.value = null;
+            insightsPeriod.value = { from: '', to: '' };
+            paymentExceptions.value = null;
             clientName.value = '';
             clientVariant.value = '';
             changeComment.value = '';
@@ -618,23 +925,45 @@ createApp({
             error.value = '';
             loading.value = path !== '/';
             try {
+                if (path.startsWith('/p/')) {
+                    const endpoint = '/proposals/' + encodeURIComponent(route.params.token);
+                    const proposal = await api(endpoint, undefined, controller.signal);
+                    if (controller.signal.aborted) return;
+                    shared.value = proposal;
+                    if (proposal?.token) {
+                        void session.then(() => {
+                            if (!controller.signal.aborted) return api(endpoint + '/view', {}, controller.signal);
+                        }).catch(() => {});
+                    }
+                    const attempt = route.query.payment;
+                    if (typeof attempt === 'string' && /^[a-f0-9-]{36}$/i.test(attempt)) {
+                        void followPaymentReturn(endpoint, attempt, controller.signal);
+                    }
+                    return;
+                }
                 await session;
                 if (controller.signal.aborted) return;
                 if (path === '/') {
-                    const [items, proposals] = await Promise.all([
-                        api('/catalog', undefined, controller.signal), api('/proposals', undefined, controller.signal),
+                    const [items] = await Promise.all([
+                        api('/catalog', undefined, controller.signal), loadTasks(true, controller.signal),
                     ]);
                     catalog.value = items;
-                    history.value = proposals;
                 } else if (path === '/history') {
                     proposalDetails.value = {};
                 projectCards.value = {};
                     await loadProposalList();
-                } else if (['/workspace', '/today', '/telegram-inbox'].includes(path)) {
+                } else if (path === '/today') {
+                    taskFeed.value = emptyTasks();
+                    if (user.value) void loadInsights(controller.signal);
+                    await loadTasks(false, controller.signal);
+                } else if (['/workspace', '/telegram-inbox'].includes(path)) {
                     history.value = await api('/proposals', undefined, controller.signal);
                     if (path === '/telegram-inbox' && user.value) await loadTelegramInbox(controller.signal);
-                } else if (path.startsWith('/p/')) {
-                    shared.value = await api('/proposals/' + encodeURIComponent(route.params.token), undefined, controller.signal);
+                } else if (path === '/integrations' && user.value) {
+                    await Promise.all([
+                        api('/estimate-operations', undefined, controller.signal).then(result => { operations.value = result; }),
+                        loadPaymentExceptions(1, controller.signal),
+                    ]);
                 }
             } catch (failure) {
                 if (!controller.signal.aborted) error.value = failure.message;
@@ -704,6 +1033,7 @@ createApp({
             reviewError.value = '';
             try {
                 issued.value = await api('/proposals', review.value.input);
+                refreshTaskFeed();
                 copied.value = false;
                 reviewDialog.value.close();
                 await copyLink();
@@ -729,6 +1059,7 @@ createApp({
                 const result = await api('/proposals/' + token + '/changes', { comment: changeComment.value, positions });
                 if (shared.value?.token === token) shared.value = { ...shared.value, ...result };
                 changeComment.value = '';
+                lineComments.value = {};
             });
         }
         function toggleArchive(item) {
@@ -740,19 +1071,24 @@ createApp({
             });
         }
 
-        function refreshReceiptData(data) {
+        function refreshReceiptData(data, updateTasks = true) {
             receiptData.value = data;
+            allocationInputs.value = data.summary.schedule.map((_, index) => data.reconciliation?.allocations[index] ? String(data.reconciliation.allocations[index] / 100) : '');
+            checkoutInputs.value = Object.fromEntries(data.summary.schedule.map((payment, index) => [index, payment.checkout_url ?? '']));
             const row = history.value.find(item => item.id === receiptItem.value.id);
             if (row) row.payment_summary = data.summary;
             const listed = proposalList.value.items.find(item => item.id === receiptItem.value.id);
             if (listed) listed.payment_summary = data.summary;
+            if (updateTasks) refreshTaskFeed();
         }
 
         function openReceipts(item) {
             return send(async () => {
                 const data = await api('/proposals/' + item.token + '/receipts');
                 receiptItem.value = item;
-                refreshReceiptData(data);
+                resetBankFile();
+                invoiceShare.value = null;
+                refreshReceiptData(data, false);
                 receiptInput.value = { index: data.summary.schedule.findIndex(payment => payment.remaining > 0),
                     amount: '', paid_on: moscowDay.format(new Date()), reference: '', request_id: crypto.randomUUID() };
                 receiptsDialog.value.showModal();
@@ -876,16 +1212,21 @@ createApp({
         const dateTime = value => new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short',
             timeZone: 'Europe/Moscow' }).format(new Date(value.replace(' ', 'T') + 'Z'));
 
-        return { paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
+        return { insights, insightsPeriod, insightsError, loadInsights, durationLabel,
+            batchDialog, batchFile, batchPreview, batchStages, batchResult, openBankBatch, setBatchFile, inspectBankBatch, applyBankBatch,
+            invoiceShare, shareInvoice, revokeInvoiceShare, copyInvoiceLink, operations, paymentExceptions, paymentExceptionReasons, changePaymentExceptionPage, recheckPaymentException, paymentReturn, deliveryLabels, refreshOperations, paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
             shareField, proposalNumber, formatMoney, addLine, issue, accept, copyLink, query, proposalList, proposalPage, loadProposalList, proposalDetails, loadProposalDetails, projectCards, loadProjectCard, draftSaved,
             duplicate, newDraft, withdraw, statusFilter, statusLabels, statusNames,
             pdfUrl: item => '/api/proposals/' + item.token + '/pdf', user, sessionReady, records, draftId, accountForm, register,
             accountDialog, authenticate, signOut, saveDraft, openDraft, selectClient, saveRecord, removeRecord, editing, notice,
+            serviceSetDialog, serviceSetName, serviceSetSelection, openServiceSets, saveServiceSet, applyServiceSet,
+            bankFile, bankFileGeneration, bankPreview, bankStages, bankLabels, resetBankFile, inspectBankReceipts, applyBankReceipts, issueInvoice, cancelInvoice,
             reviewDialog, review, reviewError, openReview, versions, changes, templateName, templateDialog, saveTemplate, useTemplate,
-            activeClient, clientCard, clientProposals, clientDrafts, followUps, todaySections, draftUpdatedLabel, changeComment, requestChanges, addStage, removeStage,
+            activeClient, clientCard, clientProposals, clientDrafts, followUps, taskCounts, taskCount, todaySections, openTaskDraft, draftUpdatedLabel, changeComment, requestChanges, addStage, removeStage,
             forgot, resetForm, resetPassword, moveStage, openClientCard, addPayment, unitPrice, toCents, importDialog,
             importResult, inspectImport, applyImport, importBase, events, dateTime, selectContractor, archiveView,
-            lineComments, toggleArchive, receiptsDialog, receiptItem, receiptData, receiptInput, openReceipts, saveReceipt,
+            emailDialog, emailRecipient, openProposalEmail, sendProposalEmail, checkoutInputs, saveCheckoutLink,
+            includeCompletedContacts, updateContactTask, allocationInputs, saveReconciliation, createProviderPayment, syncProviderPayment, lineComments, toggleArchive, receiptsDialog, receiptItem, receiptData, receiptInput, openReceipts, saveReceipt,
             voidReceipt, xlsxUrl: item => '/api/proposals/' + item.token + '/xlsx',
             telegramInbox, telegramReplies, loadTelegramInbox, replyTelegram,
             refreshTelegram: () => send(loadTelegramInbox) };

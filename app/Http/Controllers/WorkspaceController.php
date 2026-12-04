@@ -103,6 +103,14 @@ class WorkspaceController extends Controller
             ->map($this->record(...)))->header('Cache-Control', 'private, no-store');
     }
 
+    public function showRecord(Request $request, string $kind, int $id)
+    {
+        $row = $this->recordsQuery($request, $kind)->find($id);
+        abort_unless($row, 404);
+
+        return response()->json($this->record($row))->header('Cache-Control', 'private, no-store');
+    }
+
     public function save(Request $request, string $kind, ?int $id = null)
     {
         $rules = match ($kind) {
@@ -112,6 +120,13 @@ class WorkspaceController extends Controller
             'services' => ['name' => 'required|string|max:120', 'unit' => 'required|string|max:16', 'price' => ['required', Money::priceRule()],
                 'mini_category' => 'nullable|string|max:60', 'mini_description' => 'nullable|string|max:240',
                 'mini_visible' => 'nullable|boolean'],
+            'service_sets' => [
+                'name' => 'required|string|max:100',
+                'lines' => 'required|array|list|min:1|max:30', 'lines.*' => 'required|array:name,unit,price,quantity,cost,optional',
+                'lines.*.name' => 'required|string|max:120', 'lines.*.unit' => 'required|string|max:16',
+                'lines.*.price' => ['required', Money::priceRule()], 'lines.*.quantity' => 'required|integer|between:1,999',
+                'lines.*.cost' => ['nullable', Money::priceRule()], 'lines.*.optional' => 'sometimes|boolean',
+            ],
             'drafts', 'templates' => [
                 'title' => 'nullable|string|max:120', 'sender' => 'nullable|string|max:100', 'client' => 'nullable|string|max:100',
                 'sender_details' => 'nullable|string|max:240', 'client_details' => 'nullable|string|max:240',
@@ -135,6 +150,7 @@ class WorkspaceController extends Controller
                 'stages.*.name' => 'nullable|string|max:100', 'stages.*.due_on' => 'nullable|date_format:Y-m-d',
                 'lines' => 'required|array|list|min:1|max:30', 'lines.*' => 'array:name,unit,price,quantity,stage,cost,optional',
                 'change_type' => 'nullable|in:original,revision,additional_work',
+                'revision_context' => 'nullable|string|max:12000',
                 'lines.*.optional' => 'sometimes|boolean',
                 'lines.*.cost' => ['nullable', Money::priceRule()],
                 'lines.*.stage' => 'nullable|alpha_dash:ascii|max:40',
@@ -144,7 +160,7 @@ class WorkspaceController extends Controller
         };
         $data = $request->validate($rules);
         if ($kind === 'templates') {
-            unset($data['client'], $data['client_details'], $data['client_record_id'], $data['revision_of'], $data['change_type'], $data['valid_until']);
+            unset($data['client'], $data['client_details'], $data['client_record_id'], $data['revision_of'], $data['change_type'], $data['revision_context'], $data['valid_until']);
         }
         $query = $this->recordsQuery($request, $kind);
         $entry = ['payload' => json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE), 'updated_at' => now()];

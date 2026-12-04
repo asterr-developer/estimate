@@ -6,6 +6,8 @@ use App\Http\Controllers\ProposalImportController;
 use App\Http\Controllers\WorkspaceController;
 use Illuminate\Support\Facades\Route;
 
+Route::get('/invoice/{code}', [ProposalController::class, 'clientInvoice'])->where('code', '[a-f0-9]{64}')->middleware('throttle:30,1')->name('invoice.client');
+Route::get('/invoice/{code}/pdf', [ProposalController::class, 'clientInvoicePdf'])->where('code', '[a-f0-9]{64}')->middleware('throttle:15,1')->name('invoice.client.pdf');
 Route::view('/', 'estimate');
 Route::view('/history', 'estimate');
 Route::view('/workspace', 'estimate');
@@ -30,6 +32,7 @@ Route::prefix('api/telegram')->middleware('auth')->controller(MiniAppController:
 Route::prefix('api')->controller(ProposalController::class)->group(function () {
     Route::get('/catalog', 'catalog');
     Route::get('/proposals', 'index');
+    Route::get('/proposal-tasks', 'tasks');
     Route::get('/proposal-list', 'listing');
     Route::get('/proposal-list/{token}', 'listingDetails')->where('token', '[a-f0-9]{64}');
     Route::get('/projects/{token}', 'projectCard')->where('token', '[a-f0-9]{64}');
@@ -39,13 +42,38 @@ Route::prefix('api')->controller(ProposalController::class)->group(function () {
     Route::get('/proposals/{token}/pdf', 'download')->where('token', '[a-f0-9]{64}');
     Route::get('/proposals/{token}/xlsx', 'spreadsheet')->where('token', '[a-f0-9]{64}');
     Route::post('/proposals/{token}/archive', 'archive')->where('token', '[a-f0-9]{64}');
+    Route::post('/bank-receipts/inspect', 'inspectBankBatch')->middleware(['auth', 'throttle:30,1']);
+    Route::post('/bank-receipts/apply', 'applyBankBatch')->middleware(['auth', 'throttle:20,1']);
+    Route::middleware('auth')->where(['token' => '[a-f0-9]{64}'])->group(function () {
+        Route::post('/proposals/{token}/invoices', 'issueInvoice');
+        Route::post('/proposals/{token}/invoices/{invoice}/share', 'shareInvoice')->whereNumber('invoice');
+        Route::delete('/proposals/{token}/invoices/{invoice}/share', 'revokeInvoiceShare')->whereNumber('invoice');
+        Route::get('/proposals/{token}/invoices/{invoice}', 'downloadInvoice')->whereNumber('invoice');
+        Route::post('/proposals/{token}/invoices/{invoice}/cancel', 'cancelInvoice')->whereNumber('invoice');
+        Route::post('/proposals/{token}/bank-receipts/inspect', 'inspectBankReceipts')->middleware('throttle:30,1');
+        Route::post('/proposals/{token}/bank-receipts/apply', 'applyBankReceipts')->middleware('throttle:20,1');
+    });
+    Route::get('/proposals/{token}/invoice-draft', 'invoiceDraft')->where('token', '[a-f0-9]{64}')->middleware('auth');
     Route::get('/proposals/{token}/receipts', 'receipts')->where('token', '[a-f0-9]{64}');
+    Route::get('/proposals/{token}/provider-payments/{attempt}', 'providerPaymentStatus')->where('token', '[a-f0-9]{64}')->whereUuid('attempt')->middleware('throttle:30,1');
+    Route::post('/proposals/{token}/provider-payments/{payment}', 'createProviderPayment')->where('token', '[a-f0-9]{64}')->whereNumber('payment')->middleware(['auth', 'throttle:10,1']);
+    Route::post('/proposals/{token}/provider-payments/{attempt}/sync', 'syncProviderPayment')->where('token', '[a-f0-9]{64}')->whereUuid('attempt')->middleware(['auth', 'throttle:20,1']);
+    Route::post('/proposals/{token}/contact-task', 'updateContactTask')->where('token', '[a-f0-9]{64}')->middleware('auth');
+    Route::post('/proposals/{token}/reconciliation', 'reconcilePayments')->where('token', '[a-f0-9]{64}')->middleware('auth');
     Route::post('/proposals/{token}/receipts', 'storeReceipt')->where('token', '[a-f0-9]{64}');
     Route::post('/proposals/{token}/receipts/{receipt}/void', 'voidReceipt')->where('token', '[a-f0-9]{64}')->whereNumber('receipt');
+    Route::post('/proposals/{token}/view', 'recordView')->where('token', '[a-f0-9]{64}')->middleware('throttle:30,1');
+    Route::post('/proposals/{token}/email', 'sendEmail')->where('token', '[a-f0-9]{64}')->middleware(['auth', 'throttle:5,1']);
+    Route::post('/proposals/{token}/payment-links/{payment}', 'savePaymentLink')->where('token', '[a-f0-9]{64}')->whereNumber('payment')->middleware('auth');
+    Route::get('/proposals/{token}/payment-document/{payment}', 'paymentDocument')->where('token', '[a-f0-9]{64}')->whereNumber('payment')->middleware('throttle:15,1');
     Route::post('/proposals/{token}/accept', 'accept')->where('token', '[a-f0-9]{64}');
     Route::post('/proposals/{token}/withdraw', 'withdraw')->where('token', '[a-f0-9]{64}');
     Route::post('/proposals/{token}/changes', 'requestChanges')->where('token', '[a-f0-9]{64}')->middleware('throttle:10,1');
 });
+
+Route::get('/api/proposal-insights', \App\Http\Controllers\ProposalInsightsController::class)->middleware(['auth', 'throttle:30,1']);
+Route::get('/api/payment-exceptions', \App\Http\Controllers\ProposalPaymentExceptionsController::class)->middleware('auth');
+Route::get('/api/estimate-operations', \App\Http\Controllers\EstimateOperationsController::class)->middleware('auth');
 
 Route::prefix('api')->controller(WorkspaceController::class)->group(function () {
     Route::get('/session', 'session');
@@ -54,8 +82,9 @@ Route::prefix('api')->controller(WorkspaceController::class)->group(function () 
     Route::post('/session/logout', 'logout');
     Route::post('/session/forgot', 'forgot')->middleware('throttle:5,1');
     Route::post('/session/reset', 'reset')->middleware('throttle:8,1');
-    Route::middleware('auth')->where(['kind' => 'drafts|clients|services|templates|contractors', 'id' => '[0-9]+'])->group(function () {
+    Route::middleware('auth')->where(['kind' => 'drafts|clients|services|templates|contractors|service_sets', 'id' => '[0-9]+'])->group(function () {
         Route::get('/workspace/{kind}', 'records');
+        Route::get('/workspace/{kind}/{id}', 'showRecord');
         Route::post('/workspace/{kind}/{id?}', 'save');
         Route::delete('/workspace/{kind}/{id}', 'remove');
     });

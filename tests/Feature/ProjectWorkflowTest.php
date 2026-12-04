@@ -34,7 +34,14 @@ class ProjectWorkflowTest extends TestCase
         $this->actingAs($owner)->getJson('/api/projects/'.str_repeat('a', 64))->assertOk()
             ->assertJsonPath('summary.agreed', 15000)->assertJsonPath('summary.remaining', 15000)
             ->assertJsonPath('summary.accepted_count', 2);
-        $this->getJson('/api/proposal-list')->assertOk()->assertJsonPath('items.0.next_action', 'check_payment');
+        $this->getJson('/api/proposal-list')->assertOk()
+            ->assertJsonPath('items.0.next_action', 'check_payment')
+            ->assertJsonPath('items.1.next_action', 'check_payment')
+            ->assertJsonPath('items.2.next_action', null);
+        $this->getJson('/api/proposals')->assertOk()
+            ->assertJsonPath('0.payment_follow_up', true)
+            ->assertJsonPath('1.payment_follow_up', true)
+            ->assertJsonPath('2.payment_follow_up', false);
 
         $this->artisan('estimate:remind')->expectsOutput('Отправлено: 5')->assertSuccessful();
         $this->artisan('estimate:remind')->expectsOutput('Отправлено: 0')->assertSuccessful();
@@ -45,6 +52,36 @@ class ProjectWorkflowTest extends TestCase
             ->assertJsonPath('last_reminder_at', null)->assertJsonPath('reminders_configured', false);
         $this->assertDatabaseCount('proposal_reminder_deliveries', 5);
     }
+    public function test_telegram_customer_gets_payment_reminders_and_owner_gets_weekly_overdue_notice(): void
+    {
+        $this->travelTo(now()->setDate(2026, 12, 1)->setTime(12, 0));
+        $owner = User::factory()->create();
+        config(['miniapp.token' => 'fake-token', 'miniapp.reminder_chats' => json_encode([$owner->id => '123'])]);
+        Http::fake(['api.telegram.org/*' => Http::response(['ok' => true])]);
+        Http::preventStrayRequests();
+        $id = DB::table('proposals')->insertGetId([
+            'owner' => 'user:'.$owner->id, 'share_token' => str_repeat('d', 64),
+            'accepted_at' => now(), 'created_at' => now(),
+            'snapshot' => json_encode(['title' => 'Project', 'client' => 'Customer', 'total' => 10000,
+                'payments' => [['label' => 'Deposit', 'amount' => 10000, 'due_on' => '2026-12-04']]]),
+        ]);
+        DB::table('mini_requests')->insert([
+            'user_id' => $owner->id, 'visitor' => 'tg:456', 'customer' => 'Customer',
+            'proposal_id' => $id, 'items' => '[]', 'subject' => 'Project',
+        ]);
+
+        foreach ([2, 0, 1, 2, 0] as $index => $expected) {
+            $day = [1, 2, 4, 5, 6][$index];
+            $this->travelTo(now()->setDate(2026, 12, $day)->setTime(12, 0));
+            $this->assertSame($expected, app(\App\Support\ProposalReminders::class)->deliver());
+        }
+        $this->travelTo(now()->setDate(2026, 12, 12)->setTime(12, 0));
+        $this->assertSame(2, app(\App\Support\ProposalReminders::class)->deliver());
+        $this->assertSame(0, app(\App\Support\ProposalReminders::class)->deliver());
+        Http::assertSent(fn ($request) => (string) $request['chat_id'] === '456');
+        Http::assertSent(fn ($request) => (string) $request['chat_id'] === '123');
+    }
+
     public function test_deposit_remains_linked_to_original_document_after_revision_and_extra_work(): void
     {
         $owner = User::factory()->create(['name' => 'test']);
@@ -83,6 +120,9 @@ class ProjectWorkflowTest extends TestCase
         $revision = $publish(72000, ['revision_of' => $base['id']]);
         $this->getJson($url)->assertJsonPath('summary.agreed', 6000000);
         $accept($revision);
+        $this->getJson('/api/proposals/'.$revision['token'])->assertOk()
+            ->assertJsonPath('payments.remaining', 4200000)->assertJsonPath('payments.requires_reconciliation', true)
+            ->assertJsonCount(0, 'payments.schedule');
         $this->getJson($url)->assertJsonPath('summary.remaining', 4200000);
         $extra = $publish(12000, ['revision_of' => $revision['id'], 'change_type' => 'additional_work']);
         $accept($extra);
