@@ -60,8 +60,3 @@ Route::prefix('api')->controller(WorkspaceController::class)->group(function () 
         Route::delete('/workspace/{kind}/{id}', 'remove');
     });
 });
-
-Route::middleware(['auth', 'throttle:30,1'])->group(function () {
-    Route::get('/api/workspace/crm-deals', \App\Http\Controllers\CrmWorkspaceController::class);
-    Route::post('/api/workspace/crm-deals/{deal}', \App\Http\Controllers\CrmWorkspaceController::class)->whereNumber('deal');
-});

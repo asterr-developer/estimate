@@ -26,7 +26,7 @@
         <h1>Черновик сметы</h1>
         <p v-if="!sessionReady" class="loading-state" role="status">Загружаем кабинет…</p>
         <template v-else-if="!user">
-            <p>Войдите в кабинет сметчика, чтобы открыть черновик из CRM.</p>
+            <p>Войдите в кабинет, чтобы открыть сохранённый черновик.</p>
             <button type="button" class="primary" @click="error = ''; accountDialog.showModal()">Войти в кабинет</button>
         </template>
         <template v-else>
@@ -203,29 +203,12 @@
         </div>
     </template>
     <template v-else-if="page === '/integrations'">
-        <header class="heading"><div><h1>Интеграции</h1><p>Сделки из CRM и выгрузка смет в учётную систему.</p></div></header>
+        <header class="heading"><div><h1>Интеграции</h1><p>Telegram и выгрузка смет в учётную систему.</p></div></header>
         <section v-if="!user" class="panel action-panel">
-            <p>Войдите в кабинет, чтобы открыть сделки CRM.</p>
+            <p>Войдите в кабинет, чтобы открыть настройки интеграций.</p>
             <button type="button" class="primary" @click="error = ''; accountDialog.showModal()">Войти в кабинет</button>
         </section>
         <div v-else class="workspace-panels integration-grid">
-            <section class="panel crm-panel" aria-labelledby="crm-heading">
-                <div class="section-title"><h2 id="crm-heading">B2B CRM</h2>
-                    <button type="button" class="secondary" :disabled="loading || pending" @click="changeCrmPage(1)">Обновить</button>
-                </div>
-                <p v-if="exchange.crm.lastSuccess" class="muted">Последняя загрузка: {{ dateTime(exchange.crm.lastSuccess) }}</p>
-                <p v-if="exchange.crm.error" class="feedback error" role="status">{{ exchange.crm.error }}</p>
-                <p v-if="loading" class="loading-state" role="status">Загружаем сделки…</p>
-                <p v-else-if="!error && !crmResults.deals.length" class="workspace-empty">На этой странице пока нет сделок.</p>
-                <article v-for="deal in crmResults.deals" :key="deal.id" class="record-row">
-                    <div><strong>{{ deal.title }}</strong><small>Сделка №{{ deal.id }} · {{ deal.client }}</small></div>
-                    <button type="button" class="secondary" :disabled="pending" @click="openCrmDeal(deal.id)">Открыть черновик</button>
-                </article>
-                <div v-if="crmPage > 1 || crmResults.has_next" class="actions">
-                    <button type="button" class="secondary" :disabled="pending || crmPage === 1" @click="changeCrmPage(crmPage - 1)">Назад</button>
-                    <button type="button" class="secondary" :disabled="pending || !crmResults.has_next" @click="changeCrmPage(crmPage + 1)">Далее</button>
-                </div>
-            </section>
             <section class="panel integration-service" aria-labelledby="telegram-heading">
                 <h2 id="telegram-heading">Telegram</h2>
                 <p v-if="exchange.telegram.lastSuccess">Обращения загружены {{ dateTime(exchange.telegram.lastSuccess) }} · {{ telegramInbox.length }}</p>

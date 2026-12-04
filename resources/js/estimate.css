@@ -570,8 +570,7 @@ dialog.panel > .section-title {
 }
 @media (min-width: 58rem) {
     .cabinet-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .integration-grid { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); }
-    .integration-grid .crm-panel { grid-row: span 2; }
+    .integration-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .proposal-detail-body { display: grid; gap: 1rem; padding-block: .85rem 0; min-width: 0; }

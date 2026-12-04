@@ -59,8 +59,6 @@ createApp({
         const route = useRoute();
         const navigation = useRouter();
         const page = computed(() => route.path);
-        const crmResults = ref({ deals: [], has_next: false });
-        const crmPage = ref(1);
         const linkedDraft = computed(() => typeof route.query.draft === 'string' ? route.query.draft : null);
         const catalog = ref([]);
         const user = ref(null);
@@ -71,7 +69,7 @@ createApp({
         const telegramReplies = ref({});
 
         const telegramStatus = ref(null);
-        const exchange = ref({ crm: {}, telegram: {} });
+        const exchange = ref({ telegram: {} });
         async function trackExchange(key, operation, signal) {
             exchange.value[key] = { ...exchange.value[key], busy: true };
             try {
@@ -228,22 +226,6 @@ createApp({
                 lines: lines.map(({ name, quantity, price, unit, stage, cost, optional }) => ({ name, quantity, price, unit, stage, ...(optional ? { optional: true } : {}), ...(user.value && cost != null && cost !== '' ? { cost } : {}) })) };
         };
 
-        async function loadCrmDeals(number = 1, signal) {
-            crmResults.value = await trackExchange('crm', () => api('/workspace/crm-deals?page=' + number, undefined, signal), signal);
-            crmPage.value = number;
-        }
-
-        function openCrmDeal(id) {
-            return send(async () => {
-                const result = await api('/workspace/crm-deals/' + id, {});
-                await loadWorkspace();
-                const item = records.value.drafts.find(row => row.id === result.draft_id);
-                if (!item) throw new Error('Черновик не найден в кабинете.');
-                openDraft(item);
-                if (!draft.value.sender && records.value.contractors[0]) selectContractor(records.value.contractors[0].id);
-            });
-        }
-
         async function loadWorkspace() {
             const kinds = Object.keys(emptyRecords());
             const lists = await Promise.all(kinds.map(kind => api('/workspace/' + kind)));
@@ -294,7 +276,6 @@ createApp({
                 if (page.value === '/history') await loadProposalList();
                 if (['/workspace', '/today', '/telegram-inbox'].includes(page.value)) history.value = await api('/proposals');
                 if (page.value === '/telegram-inbox') await loadTelegramInbox();
-                if (page.value === '/integrations') await loadCrmDeals();
             });
         }
 
@@ -323,7 +304,7 @@ createApp({
                 proposalDetails.value = {};
                 projectCards.value = {};
                 telegramInbox.value = [];
-                exchange.value = { crm: {}, telegram: {} };
+                exchange.value = { telegram: {} };
                 telegramStatus.value = null;
                 telegramReplies.value = {};
                 editing.value = {};
@@ -652,9 +633,6 @@ createApp({
                 } else if (['/workspace', '/today', '/telegram-inbox'].includes(path)) {
                     history.value = await api('/proposals', undefined, controller.signal);
                     if (path === '/telegram-inbox' && user.value) await loadTelegramInbox(controller.signal);
-                } else if (path === '/integrations' && user.value) {
-                    crmResults.value = { deals: [], has_next: false };
-                    await loadCrmDeals(1, controller.signal);
                 } else if (path.startsWith('/p/')) {
                     shared.value = await api('/proposals/' + encodeURIComponent(route.params.token), undefined, controller.signal);
                 }
@@ -898,7 +876,7 @@ createApp({
         const dateTime = value => new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short',
             timeZone: 'Europe/Moscow' }).format(new Date(value.replace(' ', 'T') + 'Z'));
 
-        return { paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, crmResults, crmPage, openCrmDeal, changeCrmPage: number => send(() => loadCrmDeals(number)), catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
+        return { paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
             shareField, proposalNumber, formatMoney, addLine, issue, accept, copyLink, query, proposalList, proposalPage, loadProposalList, proposalDetails, loadProposalDetails, projectCards, loadProjectCard, draftSaved,
             duplicate, newDraft, withdraw, statusFilter, statusLabels, statusNames,
             pdfUrl: item => '/api/proposals/' + item.token + '/pdf', user, sessionReady, records, draftId, accountForm, register,
