@@ -3,12 +3,13 @@
 namespace App\Jobs;
 
 use App\Support\ProposalReplacement;
+use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 
-class SendProposalEmail implements ShouldQueue
+class SendProposalEmail implements ShouldQueue, ShouldBeEncrypted
 {
     use Queueable;
 
@@ -23,7 +24,8 @@ class SendProposalEmail implements ShouldQueue
         $validUntil = $snapshot['valid_until'] ?? null;
         if (!$row || ProposalReplacement::find($row, $snapshot['client'])
             || (!$row->accepted_at && $validUntil !== null && $validUntil < today('Europe/Moscow')->toDateString())) {
-            $this->setStatus('cancelled');
+            DB::table('proposal_email_attempts')->where('id', $this->attemptId)
+                ->where('status', 'queued')->update(['status' => 'cancelled']);
 
             return;
         }
@@ -50,6 +52,7 @@ class SendProposalEmail implements ShouldQueue
 
     private function setStatus(string $status): void
     {
-        DB::table('proposal_email_attempts')->where('id', $this->attemptId)->update(['status' => $status]);
+        DB::table('proposal_email_attempts')->where('id', $this->attemptId)->where('status', 'sending')
+            ->update(['status' => $status, 'sent_at' => $status === 'sent' ? now() : null]);
     }
 }

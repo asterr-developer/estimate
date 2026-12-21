@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Testing\AssertableJsonString;
 use Tests\TestCase;
 
 class FinanceTest extends TestCase
@@ -24,7 +25,7 @@ class FinanceTest extends TestCase
             ->assertJsonPath('snapshot.total', 2196054)->json('snapshot');
         $this->assertSame(2196054, array_sum(array_column($review['payments'], 'amount')));
         $issued = $this->postJson('/api/proposals', $data)->assertCreated()->json();
-        $this->assertSame($review, $issued['snapshot']);
+        (new AssertableJsonString($issued['snapshot']))->assertExact($review);
         $this->get('/api/proposals/'.$issued['token'].'/pdf')->assertOk()->assertHeader('Content-Type', 'application/pdf');
 
         $this->postJson('/api/review', array_replace($data, ['vat_mode' => 'included']))->assertOk()

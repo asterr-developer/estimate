@@ -150,4 +150,27 @@ final class ProposalPaymentHistory
         return ['paid' => array_sum(array_column($schedule, 'paid')), 'remaining' => array_sum(array_column($schedule, 'remaining')),
             'schedule' => $schedule];
     }
+
+    public static function currentSummary(object $row, array $snapshot, bool $includeLinks = true): array
+    {
+        $paid = DB::table('proposal_receipts')->where('proposal_id', $row->id)->whereNull('voided_at')
+            ->selectRaw('payment_index, SUM(amount) AS paid')->groupBy('payment_index')->pluck('paid', 'payment_index');
+        $summary = self::reconciledSummary($row, $snapshot, $paid->all());
+
+        return $includeLinks && !$summary['requires_reconciliation'] ? self::withPaymentLinks($row, $summary) : $summary;
+    }
+
+    public static function withPaymentLinks(object $row, array $summary): array
+    {
+        $links = DB::table('proposal_payment_links')->where('proposal_id', $row->id)->get()->keyBy('payment_index');
+        foreach ($summary['schedule'] as $index => &$payment) {
+            $link = $links->get($index);
+            if ($link && (int) $link->remaining === $payment['remaining'] && $payment['remaining'] > 0) {
+                $payment['checkout_url'] = $link->url;
+            }
+        }
+        unset($payment);
+
+        return $summary;
+    }
 }

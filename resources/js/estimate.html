@@ -271,6 +271,11 @@
                 <h2 id="bank-batch-heading">Банковская выписка</h2>
                 <p>Один файл для нескольких счетов. Подтвердите операции и этапы перед записью.</p>
                 <button type="button" class="secondary" @click="openBankBatch">Загрузить выписку</button>
+                <form action="/api/receipt-register.csv" method="get" class="dialog-fields">
+                    <label>Оплаты с <input type="date" name="from" required></label>
+                    <label>Оплаты по <input type="date" name="to" required></label>
+                    <button class="secondary" type="submit">Скачать реестр поступлений CSV</button>
+                </form>
             </section>
             <section class="panel integration-service" aria-labelledby="erp-heading">
                 <h2 id="erp-heading">Экспорт в ERP</h2>
@@ -533,10 +538,16 @@
             <template v-if="insights">
                 <p>Выпущено редакций за период: <strong>{{ insights.issued }}</strong></p>
                 <dl class="receipt-totals">
-                    <div v-for="[key, label] in [['opened','Первое открытие'],['responded','Первый ответ'],['receipt','Регистрация первого поступления']]" :key="key">
+                    <div v-for="[key, label] in [['opened','Первое открытие ссылки'],['responded','Первый ответ'],['receipt','Регистрация первого поступления']]" :key="key">
                         <dt>{{ label }}</dt>
                         <dd>{{ insights.stages[key].count }} из {{ insights.issued }}</dd>
                         <small>Медиана от выпуска · {{ durationLabel(insights.stages[key].median_minutes) }}</small>
+                    </div>
+                    <div v-if="insights.receipt_after_email">
+                        <dt>Регистрация первого поступления после письма</dt>
+                        <dd>{{ insights.receipt_after_email.count }} из {{ insights.receipt_after_email.sent }}</dd>
+                        <small>Медиана от отправки до записи в кабинете · {{ durationLabel(insights.receipt_after_email.median_minutes) }}</small>
+                        <small>Показатель учитывает поступления из любого канала.</small>
                     </div>
                 </dl>
             </template>
@@ -809,20 +820,36 @@
         </details>
         <details v-if="receiptData.invoices.length" class="change-request" open>
             <summary>Выставленные счета</summary>
+            <button type="button" class="secondary" :disabled="pending" @click="refreshInvoiceStatuses">Обновить статусы писем</button>
             <div v-for="invoice in receiptData.invoices" :key="invoice.id" class="record-row">
                 <div><strong>{{ invoice.number }} · {{ formatMoney(invoice.amount) }}</strong>
                     <small>{{ invoice.issued_on.split('-').reverse().join('.') }}<template v-if="invoice.cancelled_at"> · Отменён</template><template v-else-if="invoice.shared_at"> · Ссылка выдана</template></small>
+                    <small v-if="invoice.email_status">Счёт: {{ deliveryLabels[invoice.email_status] }}</small>
+                    <small v-if="invoice.reminder_status">Напоминание: {{ deliveryLabels[invoice.reminder_status] }}</small>
                 </div>
                 <div class="editor-actions">
                     <a class="secondary" :href="'/api/proposals/' + receiptItem.token + '/invoices/' + invoice.id">Скачать PDF</a>
-                    <button v-if="!invoice.cancelled_at && receiptData.invoice_share_available" type="button" class="secondary" :disabled="pending" @click="shareInvoice(invoice)">{{ invoice.shared_at ? 'Обновить ссылку' : 'Выдать клиенту' }}</button>
-                    <button v-if="invoice.shared_at && !invoice.cancelled_at" type="button" class="secondary" :disabled="pending" @click="revokeInvoiceShare(invoice)">Отозвать ссылку</button>
+                    <button v-if="!invoice.cancelled_at && receiptData.invoice_share_available" type="button" class="secondary" :disabled="pending" @click="shareInvoice(invoice)">{{ invoice.manual_shared_at ? 'Обновить ссылку для копирования' : 'Создать ссылку для копирования' }}</button>
+                    <template v-if="!invoice.cancelled_at && receiptData.summary.checkout_available && receiptData.summary.remaining">
+                        <button type="button" class="secondary" :disabled="pending" @click="openInvoiceEmail(invoice, 'invoice')">Отправить счёт</button>
+                        <button type="button" class="secondary" :disabled="pending" @click="openInvoiceEmail(invoice, 'reminder')">Напомнить об оплате</button>
+                    </template>
+                    <button v-if="invoice.shared_at && !invoice.cancelled_at" type="button" class="secondary" :disabled="pending" @click="revokeInvoiceShare(invoice)">Отозвать все ссылки</button>
                     <button v-if="!invoice.cancelled_at" type="button" class="secondary" :disabled="pending" @click="cancelInvoice(invoice)">Отменить счёт</button>
                 </div>
             </div>
         </details>
+        <form v-if="invoiceEmail" class="dialog-fields" @submit.prevent="sendInvoiceEmail">
+            <h3>{{ invoiceEmail.kind === 'invoice' ? 'Отправить счёт' : 'Напомнить об оплате' }} · {{ invoiceEmail.number }}</h3>
+            <label>Почта получателя <input type="email" v-model.trim="invoiceEmail.email" maxlength="254" required></label>
+            <div class="editor-actions">
+                <button type="submit" class="primary" :disabled="pending">Отправить письмо</button>
+                <button type="button" class="secondary" :disabled="pending" @click="invoiceEmail = null">Закрыть форму</button>
+            </div>
+        </form>
         <div v-if="invoiceShare" class="dialog-fields">
             <label>Ссылка на счёт<input :value="invoiceShare.url" readonly data-invoice-share @focus="$event.target.select()"></label>
+            <small>Действует до {{ dateTime(invoiceShare.expires_at) }}.</small>
             <button type="button" class="secondary" @click="copyInvoiceLink">{{ invoiceShare.copied ? 'Скопировано' : 'Скопировать ссылку' }}</button>
         </div>
         <details v-if="user && receiptData.summary.checkout_available" class="change-request">
@@ -869,6 +896,7 @@
     <p>CSV в UTF-8. Заголовок <code>id;date;amount;invoice</code>. Укажите номер счёта для автоматического поиска КП.</p>
     <p v-if="error" class="feedback error" role="alert">{{ error }}</p>
     <p v-if="batchResult !== null" role="status">Записано операций: {{ batchResult }}</p>
+    <button v-if="batchPreview?.rows.some(entry => entry.status !== 'ready')" type="button" class="secondary" @click="downloadBankExceptions">Скачать исключения CSV</button>
     <form class="dialog-fields" @submit.prevent="inspectBankBatch">
         <label>Файл выписки<input type="file" accept=".csv,text/csv" required @change="setBatchFile($event.target.files[0])"></label>
         <button class="secondary" :disabled="pending || !batchFile">Предпросмотр</button>

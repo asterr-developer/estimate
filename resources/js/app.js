@@ -98,7 +98,28 @@ createApp({
         const batchFile = ref(null);
         const batchPreview = ref(null);
         const batchStages = ref({});
+
         const batchResult = ref(null);
+        function downloadBankExceptions() {
+            const rows = batchPreview.value.rows.filter(entry => entry.status !== 'ready');
+            const labels = { invalid: 'Проверьте поля', duplicate: 'Повтор или уже учтено',
+                missing_invoice: 'Не указан счёт', other_invoice: 'Счёт недоступен', needs_review: 'Нужна сверка' };
+            const cell = value => {
+                let text = String(value ?? '');
+                if (/^[\s\u200B-\u200F\u202A-\u202E\u2060-\u206F]*[=+\-@]|^[\t\r\n]/u.test(text)) text = "'" + text;
+                return '"' + text.replaceAll('"', '""') + '"';
+            };
+            const data = [['Строка', 'Операция', 'Дата', 'Сумма, ₽', 'Счёт', 'Причина'],
+                ...rows.map(entry => [entry.line, entry.id, entry.date, entry.amount == null ? '' :
+                    (entry.amount / 100).toFixed(2).replace('.', ','), entry.invoice, labels[entry.status] ?? entry.status])];
+            const url = URL.createObjectURL(new Blob(['\uFEFF', data.map(row => row.map(cell).join(';')).join('\r\n')],
+                { type: 'text/csv;charset=utf-8' }));
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'bank-exceptions.csv';
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
         function openBankBatch() {
             setBatchFile(null);
             batchDialog.value.showModal();
@@ -265,19 +286,24 @@ createApp({
         const emailDialog = ref(null);
         const emailRecipient = ref('');
         const emailItem = ref(null);
+        let proposalEmailRequest = null;
         const checkoutInputs = ref({});
         function openProposalEmail(item) {
             emailItem.value = item;
             emailRecipient.value = '';
+            proposalEmailRequest = null;
             emailDialog.value.showModal();
         }
         function sendProposalEmail() {
             return send(async () => {
-                await api('/proposals/' + emailItem.value.token + '/email', { email: emailRecipient.value });
-                emailItem.value.email_status = 'queued';
+                if (proposalEmailRequest?.email !== emailRecipient.value) {
+                    proposalEmailRequest = { email: emailRecipient.value, request_id: crypto.randomUUID() };
+                }
+                const result = await api('/proposals/' + emailItem.value.token + '/email', proposalEmailRequest);
+                emailItem.value.email_status = result.status;
                 emailItem.value.contact_task = null;
                 emailDialog.value.close();
-                notice.value = 'Письмо поставлено в очередь.';
+                notice.value = deliveryLabels[result.status] ?? 'Статус отправки доступен в карточке предложения.';
             });
         }
         function saveCheckoutLink(index, payment) {
@@ -291,7 +317,27 @@ createApp({
         const receiptItem = ref(null);
         const receiptData = ref(null);
         const invoiceRequests = new Map();
+
         const invoiceShare = ref(null);
+        const invoiceEmail = ref(null);
+        function openInvoiceEmail(invoice, kind) {
+            invoiceEmail.value = { id: invoice.id, number: invoice.number, kind, email: '', request_id: crypto.randomUUID() };
+        }
+        function refreshInvoiceStatuses() {
+            return send(async () => {
+                refreshReceiptData(await api('/proposals/' + receiptItem.value.token + '/receipts'), false);
+            });
+        }
+        function sendInvoiceEmail() {
+            return send(async () => {
+                const { id, kind, email, request_id } = invoiceEmail.value;
+                const endpoint = '/proposals/' + receiptItem.value.token;
+                const result = await api(endpoint + '/invoices/' + id + '/email', { kind, email, request_id });
+                invoiceEmail.value = null;
+                notice.value = deliveryLabels[result.status] ?? 'Статус отправки доступен в карточке счёта.';
+                refreshReceiptData(await api(endpoint + '/receipts'), false);
+            });
+        }
         async function copyInvoiceLink() {
             try {
                 await navigator.clipboard.writeText(invoiceShare.value.url);
@@ -303,19 +349,19 @@ createApp({
             }
         }
         function shareInvoice(invoice) {
-            if (invoice.shared_at && !window.confirm('Создать новую ссылку? Предыдущая перестанет открываться.')) return;
+            if (invoice.manual_shared_at && !window.confirm('Обновить ссылку для копирования? Предыдущая скопированная ссылка перестанет открываться.')) return;
             return send(async () => {
                 const endpoint = '/proposals/' + receiptItem.value.token;
                 const result = await api(endpoint + '/invoices/' + invoice.id + '/share', {});
-                invoiceShare.value = { id: invoice.id, url: new URL(result.url, location.origin).href, copied: false };
-                invoice.shared_at = new Date().toISOString();
+                invoiceShare.value = { id: invoice.id, url: new URL(result.url, location.origin).href, copied: false, expires_at: result.expires_at };
+                invoice.manual_shared_at = invoice.shared_at = new Date().toISOString();
             });
         }
         function revokeInvoiceShare(invoice) {
-            if (!window.confirm('Отозвать ссылку на счёт ' + invoice.number + '?')) return;
+            if (!window.confirm('Отозвать все ссылки на счёт ' + invoice.number + ', включая ссылки из писем?')) return;
             return send(async () => {
                 await api('/proposals/' + receiptItem.value.token + '/invoices/' + invoice.id + '/share', undefined, undefined, 'DELETE');
-                invoice.shared_at = null;
+                invoice.manual_shared_at = invoice.shared_at = null;
                 if (invoiceShare.value?.id === invoice.id) invoiceShare.value = null;
             });
         }
@@ -1088,6 +1134,7 @@ createApp({
                 receiptItem.value = item;
                 resetBankFile();
                 invoiceShare.value = null;
+                invoiceEmail.value = null;
                 refreshReceiptData(data, false);
                 receiptInput.value = { index: data.summary.schedule.findIndex(payment => payment.remaining > 0),
                     amount: '', paid_on: moscowDay.format(new Date()), reference: '', request_id: crypto.randomUUID() };
@@ -1213,8 +1260,8 @@ createApp({
             timeZone: 'Europe/Moscow' }).format(new Date(value.replace(' ', 'T') + 'Z'));
 
         return { insights, insightsPeriod, insightsError, loadInsights, durationLabel,
-            batchDialog, batchFile, batchPreview, batchStages, batchResult, openBankBatch, setBatchFile, inspectBankBatch, applyBankBatch,
-            invoiceShare, shareInvoice, revokeInvoiceShare, copyInvoiceLink, operations, paymentExceptions, paymentExceptionReasons, changePaymentExceptionPage, recheckPaymentException, paymentReturn, deliveryLabels, refreshOperations, paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
+            batchDialog, batchFile, batchPreview, batchStages, batchResult, openBankBatch, setBatchFile, inspectBankBatch, applyBankBatch, downloadBankExceptions,
+            invoiceShare, invoiceEmail, openInvoiceEmail, sendInvoiceEmail, refreshInvoiceStatuses, shareInvoice, revokeInvoiceShare, copyInvoiceLink, operations, paymentExceptions, paymentExceptionReasons, changePaymentExceptionPage, recheckPaymentException, paymentReturn, deliveryLabels, refreshOperations, paymentReminder, paymentReminderField, paymentReminderDialog, reminderFeedback, openPaymentReminder, copyPaymentReminder, clientVariant, reviewVariant, draftStatus, previewActualSize, recordFeedback, telegramFeedback, closeActionMenu, exchange, telegramStatus, checkTelegram, openClientChanges, catalogDialog, catalogSelection, catalogChoices, selectedServices, openCatalog, selectTypicalServices, applyCatalog, nextProposalAction, page, linkedDraft, catalog, history, shared, issued, clientName, pending, loading, error, draft, preview, shareUrl, copied,
             shareField, proposalNumber, formatMoney, addLine, issue, accept, copyLink, query, proposalList, proposalPage, loadProposalList, proposalDetails, loadProposalDetails, projectCards, loadProjectCard, draftSaved,
             duplicate, newDraft, withdraw, statusFilter, statusLabels, statusNames,
             pdfUrl: item => '/api/proposals/' + item.token + '/pdf', user, sessionReady, records, draftId, accountForm, register,

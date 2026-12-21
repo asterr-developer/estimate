@@ -24,11 +24,25 @@ final class ProposalInsightsController
         $firstPayments = DB::table('proposal_receipts')->whereNull('voided_at')
             ->whereIn('proposal_id', (clone $cohort)->select('id'))
             ->selectRaw('proposal_id, MIN(created_at) AS first_receipt_at')->groupBy('proposal_id');
+        $firstEmails = DB::table('proposal_email_attempts')->where('status', 'sent')->whereNotNull('sent_at')
+            ->whereIn('proposal_id', (clone $cohort)->select('id'))
+            ->selectRaw('proposal_id, MIN(sent_at) AS first_sent_at')->groupBy('proposal_id');
         $durations = ['opened' => [], 'responded' => [], 'receipt' => []];
+        $afterEmail = [];
+        $sent = 0;
         $issued = 0;
         foreach ($cohort->leftJoinSub($firstPayments, 'payments', 'payments.proposal_id', '=', 'proposals.id')
-            ->select(['proposals.created_at', 'first_viewed_at', 'accepted_at', 'revision_requested_at', 'first_receipt_at'])->cursor() as $row) {
+            ->leftJoinSub($firstEmails, 'emails', 'emails.proposal_id', '=', 'proposals.id')
+            ->select(['proposals.created_at', 'first_viewed_at', 'accepted_at', 'revision_requested_at', 'first_receipt_at', 'first_sent_at'])->cursor() as $row) {
             $issued++;
+            if ($row->first_sent_at !== null) {
+                $sent++;
+                if ($row->first_receipt_at !== null && $row->first_receipt_at >= $row->first_sent_at) {
+                    $minutes = CarbonImmutable::parse($row->first_sent_at, 'UTC')
+                        ->diffInMinutes(CarbonImmutable::parse($row->first_receipt_at, 'UTC'));
+                    $afterEmail[] = (int) round($minutes);
+                }
+            }
             $responseTimes = array_filter([$row->accepted_at, $row->revision_requested_at]);
             $milestones = [
                 'opened' => $row->first_viewed_at,
@@ -48,6 +62,7 @@ final class ProposalInsightsController
 
         return response()->json([
             'from' => $from->toDateString(), 'to' => $to->toDateString(), 'issued' => $issued,
+            'receipt_after_email' => ['sent' => $sent, 'count' => count($afterEmail), 'median_minutes' => $this->median($afterEmail)],
             'stages' => array_map(fn (array $durations) => [
                 'count' => count($durations), 'median_minutes' => $this->median($durations),
             ], $durations),

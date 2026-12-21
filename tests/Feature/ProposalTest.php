@@ -108,7 +108,7 @@ class ProposalTest extends TestCase
         $this->postJson($url.'/accept', ['name' => 'Анна'])->assertUnprocessable()
             ->assertJsonValidationErrors('name');
         $pdf = $this->get($url.'/pdf')->assertOk()->assertHeader('Content-Type', 'application/pdf')
-            ->assertHeader('Content-Disposition', 'attachment; filename="estimate-0001.pdf"');
+            ->assertHeader('Content-Disposition', sprintf('attachment; filename="estimate-%04d.pdf"', $proposal['id']));
         $this->assertStringStartsWith('%PDF-', $pdf->getContent());
         $this->get('/api/proposals/'.str_repeat('f', 64).'/pdf')->assertNotFound();
     }

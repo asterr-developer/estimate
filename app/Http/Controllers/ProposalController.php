@@ -2,11 +2,13 @@
 
 namespace App\Http\Controllers;
 
-use Dompdf\Dompdf;
-use Dompdf\Options;
 use App\Support\Money;
 use App\Support\ProjectTotals;
+use App\Support\ProposalAccess;
+use App\Support\ProposalPaymentHistory;
 use App\Support\ProposalWorkbook;
+use Dompdf\Dompdf;
+use Dompdf\Options;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -26,14 +28,14 @@ class ProposalController extends Controller
     public function tasks(Request $request, \App\Support\ProposalTaskFeed $feed)
     {
         $counts = $request->boolean('counts');
-        $data = $feed->build($this->owner($request), $request->user()?->id, $counts);
+        $data = $feed->build(ProposalAccess::owner($request), $request->user()?->id, $counts);
 
         return response()->json($data)->header('Cache-Control', 'private, no-store');
     }
 
     public function index(Request $request)
     {
-        $owner = $this->owner($request);
+        $owner = ProposalAccess::owner($request);
         $receipts = DB::table('proposal_receipts as r')->join('proposals as p', 'p.id', '=', 'r.proposal_id')
             ->where('p.owner', $owner)->whereNull('r.voided_at')->select('r.proposal_id', 'r.payment_index')
             ->selectRaw('sum(r.amount) as paid')->groupBy('r.proposal_id', 'r.payment_index')->get()->groupBy('proposal_id');
@@ -44,11 +46,11 @@ class ProposalController extends Controller
             ->whereIn('proposal_id', $ids)->selectRaw('MAX(id)')->groupBy('proposal_id'))->pluck('status', 'proposal_id');
         $contactStates = DB::table('proposal_contact_tasks')->whereIn('proposal_id', $ids)->get()->keyBy('proposal_id');
         $acceptedRevisions = \App\Support\ProposalReplacement::acceptedClientsByParent($owner, $ids->all());
-        $reconciliations = \App\Support\ProposalPaymentHistory::batchReconciliations($owner, $rows);
+        $reconciliations = ProposalPaymentHistory::batchReconciliations($owner, $rows);
         $rows = $rows->map(function ($row) use ($receipts, $costs, $emailStatuses, $contactStates, $acceptedRevisions, $reconciliations) {
             $data = $this->serialize($row);
             $paid = $receipts->get($row->id, collect())->pluck('paid', 'payment_index')->all();
-            $summary = \App\Support\ProposalPaymentHistory::reconciledSummary($row, $data['snapshot'], $paid, $reconciliations[$row->id]);
+            $summary = ProposalPaymentHistory::reconciledSummary($row, $data['snapshot'], $paid, $reconciliations[$row->id]);
 
             return $data + ['archived_at' => $row->archived_at, 'payment_summary' => $summary,
                 'payment_follow_up' => $data['status'] === 'accepted'
@@ -63,9 +65,9 @@ class ProposalController extends Controller
     public function updateContactTask(Request $request, string $token)
     {
         $data = $request->validate(['state' => 'required|in:open,snoozed,done']);
-        $row = $this->owned($request, $token);
+        $row = ProposalAccess::owned($request, $token);
         $item = $this->serialize($row);
-        $this->ensureCurrent($row, $item);
+        ProposalAccess::ensureCurrent($row, $item['snapshot']);
         abort_unless(!$row->archived_at && $item['status'] === 'pending', 422);
         if ($data['state'] === 'open') {
             DB::table('proposal_contact_tasks')->where('proposal_id', $row->id)->delete();
@@ -86,7 +88,7 @@ class ProposalController extends Controller
             'status' => 'nullable|in:all,pending,changes,accepted,expired,withdrawn',
             'page' => 'nullable|integer|min:1|max:1000000',
         ]);
-        $base = DB::table('proposals')->where('owner', $this->owner($request));
+        $base = DB::table('proposals')->where('owner', ProposalAccess::owner($request));
         $base = !empty($data['archived']) ? $base->whereNotNull('archived_at') : $base->whereNull('archived_at');
         $sqlite = DB::connection()->getDriverName() === 'sqlite';
         $json = fn ($key) => $sqlite ? "json_extract(snapshot, '$.$key')" : "json_unquote(json_extract(snapshot, '$.$key'))";
@@ -126,12 +128,12 @@ class ProposalController extends Controller
 
         $costs = $this->costsFor($page->getCollection()->pluck('id'));
         $acceptedRevisions = \App\Support\ProposalReplacement::acceptedClientsByParent(
-            $this->owner($request), $page->getCollection()->pluck('id')->all(),
+            ProposalAccess::owner($request), $page->getCollection()->pluck('id')->all(),
         );
-        $reconciliations = \App\Support\ProposalPaymentHistory::batchReconciliations($this->owner($request), $page->getCollection());
+        $reconciliations = ProposalPaymentHistory::batchReconciliations(ProposalAccess::owner($request), $page->getCollection());
         $items = $page->getCollection()->map(function ($row) use ($paid, $costs, $acceptedRevisions, $reconciliations) {
             $item = $this->serialize($row);
-            $summary = \App\Support\ProposalPaymentHistory::reconciledSummary($row, $item['snapshot'], $paid->get($row->id, collect())->pluck('paid', 'payment_index')->all(), $reconciliations[$row->id]);
+            $summary = ProposalPaymentHistory::reconciledSummary($row, $item['snapshot'], $paid->get($row->id, collect())->pluck('paid', 'payment_index')->all(), $reconciliations[$row->id]);
 
             return array_intersect_key($item, array_flip(['id', 'token', 'status', 'revision_of', 'revision_requested_at', 'first_viewed_at'])) + [
                 'archived_at' => $row->archived_at,
@@ -155,7 +157,7 @@ class ProposalController extends Controller
 
     public function listingDetails(Request $request, string $token)
     {
-        $row = $this->owned($request, $token);
+        $row = ProposalAccess::owned($request, $token);
         $related = DB::table('proposals')->where('owner', $row->owner);
         $previous = $row->revision_of ? (clone $related)->find($row->revision_of) : null;
         $children = $related->where('revision_of', $row->id)->get(['id', 'share_token as token', 'created_at']);
@@ -171,7 +173,7 @@ class ProposalController extends Controller
 
     public function projectCard(Request $request, string $token)
     {
-        $current = $this->owned($request, $token);
+        $current = ProposalAccess::owned($request, $token);
         $related = DB::table('proposals')->where('owner', $current->owner);
         if ($current->crm_deal_key) {
             $related->where('crm_deal_key', $current->crm_deal_key);
@@ -212,7 +214,7 @@ class ProposalController extends Controller
             $item = $this->serialize($row, includeAgreement: true);
             $entries = $receipts->get($row->id, collect());
             $item['receipts'] = $entries->values();
-            $item['payment_summary'] = \App\Support\ProposalPaymentHistory::paymentSummary($item['snapshot'],
+            $item['payment_summary'] = ProposalPaymentHistory::paymentSummary($item['snapshot'],
                 $entries->groupBy('payment_index')->map(fn ($rows) => $rows->sum('amount'))->all());
             $item['margin'] = $this->margin($costs->get($row->id, collect()), $item['snapshot']);
             $item['documents'] = ['pdf' => '/api/proposals/'.$row->share_token.'/pdf',
@@ -324,7 +326,7 @@ class ProposalController extends Controller
             'lines.*.cost' => ['nullable', Money::priceRule()],
             'lines.*.optional' => 'sometimes|boolean',
         ]);
-        $owner = $this->owner($request);
+        $owner = ProposalAccess::owner($request);
         $revisionOf = $data['revision_of'] ?? null;
         $clientRecordId = $data['client_record_id'] ?? null;
         unset($data['revision_of'], $data['client_record_id']);
@@ -439,7 +441,7 @@ class ProposalController extends Controller
 
     public function show(string $token)
     {
-        $row = $this->find($token);
+        $row = ProposalAccess::find($token);
         $proposal = $this->serialize($row);
         if ($proposal['revision_of']) {
             $previous = DB::table('proposals')->where('owner', $row->owner)->find($proposal['revision_of']);
@@ -458,27 +460,15 @@ class ProposalController extends Controller
             }
         }
 
-        if ($replacement = $this->replacement($row, $proposal)) {
+        if ($replacement = ProposalAccess::replacement($row, $proposal['snapshot'])) {
             $proposal['replacement'] = $replacement;
         }
         if ($row->accepted_at) {
-            $proposal['payments'] = $this->publicPayments($row, $proposal['snapshot'], !$row->archived_at && empty($proposal['replacement']));
+            $proposal['payments'] = ProposalPaymentHistory::currentSummary($row, $proposal['snapshot'], !$row->archived_at && empty($proposal['replacement']));
         }
         unset($proposal['client_record_id'], $proposal['first_viewed_at']);
 
         return response()->json($proposal)->header('Cache-Control', 'private, no-store');
-    }
-
-    private function replacement(object $row, array $proposal): ?array
-    {
-        return \App\Support\ProposalReplacement::find($row, $proposal['snapshot']['client']);
-    }
-
-    private function ensureCurrent(object $row, array $proposal): void
-    {
-        if ($this->replacement($row, $proposal)) {
-            throw ValidationException::withMessages(['proposal' => 'Выпущена новая версия. Откройте актуальное предложение.']);
-        }
     }
 
     public function accept(Request $request, string $token)
@@ -499,7 +489,7 @@ class ProposalController extends Controller
                 }
                 return;
             }
-            $this->ensureCurrent($row, $proposal);
+            ProposalAccess::ensureCurrent($row, $proposal['snapshot']);
             if (isset($snapshot['base_option']) !== ($variant !== null)) {
                 throw ValidationException::withMessages(['variant' => 'Проверьте выбранный вариант предложения.']);
             }
@@ -554,7 +544,7 @@ class ProposalController extends Controller
 
     public function withdraw(Request $request, string $token)
     {
-        $query = DB::table('proposals')->where('owner', $this->owner($request))->where('share_token', $token);
+        $query = DB::table('proposals')->where('owner', ProposalAccess::owner($request))->where('share_token', $token);
         abort_unless((clone $query)->exists(), 404, 'Предложение не найдено.');
         (clone $query)->whereNull('accepted_at')->whereNull('withdrawn_at')->update(['withdrawn_at' => now()]);
         $proposal = $this->serialize($query->first());
@@ -578,7 +568,7 @@ class ProposalController extends Controller
             $row = DB::table('proposals')->where('share_token', $token)->lockForUpdate()->first();
             abort_unless($row, 404);
             $proposal = $this->serialize($row);
-            $this->ensureCurrent($row, $proposal);
+            ProposalAccess::ensureCurrent($row, $proposal['snapshot']);
             foreach ($data['positions'] ?? [] as $position) {
                 if (!isset($proposal['snapshot']['lines'][$position['index']])) {
                     throw ValidationException::withMessages(['positions' => 'Позиция отсутствует в этой версии сметы.']);
@@ -620,406 +610,16 @@ class ProposalController extends Controller
     public function archive(Request $request, string $token)
     {
         $data = $request->validate(['archived' => 'required|boolean']);
-        $row = $this->owned($request, $token);
+        $row = ProposalAccess::owned($request, $token);
         DB::table('proposals')->where('id', $row->id)->update(['archived_at' => $data['archived'] ? ($row->archived_at ?? now()) : null]);
 
         return $request->boolean('compact') ? response()->noContent() : $this->index($request);
     }
 
-    public function receipts(Request $request, string $token)
-    {
-        $proposal = $this->owned($request, $token);
-        $rows = DB::table('proposal_receipts')->where('proposal_id', $proposal->id)->orderByDesc('id')
-            ->get(['id', 'payment_index', 'amount', 'paid_on', 'reference', 'voided_at']);
-        $paid = $rows->whereNull('voided_at')->groupBy('payment_index')->map(fn ($group) => $group->sum('amount'))->all();
-
-        $item = $this->serialize($proposal);
-        $reconciliation = \App\Support\ProposalPaymentHistory::reconciliation($proposal, $item['snapshot']);
-        $summary = \App\Support\ProposalPaymentHistory::paymentSummary($item['snapshot'], \App\Support\ProposalPaymentHistory::apply($paid, $reconciliation['allocations']));
-        if ($reconciliation['pending']) {
-            $summary['paid'] += $reconciliation['previous'] - array_sum($reconciliation['allocations']);
-            $summary['remaining'] = max(0, $item['snapshot']['total'] - $summary['paid']);
-        }
-        $summary['checkout_available'] = $proposal->accepted_at && !$proposal->archived_at
-            && !$this->replacement($proposal, $item)
-            && !$reconciliation['pending'];
-        $canReconcile = $proposal->accepted_at && !$proposal->archived_at && !$this->replacement($proposal, $item);
-        $reconciliation['editable'] = (bool) $canReconcile;
-
-        return response()->json([
-            'rows' => $rows,
-            'invoices' => DB::table('proposal_invoices')->where('proposal_id', $proposal->id)->latest('id')
-                ->select(['id', 'issued_on', 'summary', 'cancelled_at'])->addSelect(['shared_at' => DB::table('proposal_invoice_shares')->select('created_at')
-                    ->whereColumn('invoice_id', 'proposal_invoices.id')->whereNull('revoked_at')->latest('id')->limit(1)])
-                ->get()->map(fn ($invoice) => [
-                    'id' => $invoice->id, 'number' => $this->invoiceNumber($invoice->id), 'issued_on' => $invoice->issued_on,
-                    'amount' => json_decode($invoice->summary, true, flags: JSON_THROW_ON_ERROR)['remaining'],
-                    'cancelled_at' => $invoice->cancelled_at, 'shared_at' => $invoice->shared_at,
-                ]),
-            'invoice_share_available' => $proposal->accepted_at && !$proposal->archived_at
-                && !$proposal->withdrawn_at && !$this->replacement($proposal, $item),
-            'invoice_draft_available' => $summary['checkout_available'] && $summary['remaining'] > 0
-                && filled($item['snapshot']['sender_details'] ?? null),
-            'reconciliation' => $reconciliation + ['history' => DB::table('proposal_payment_plans')
-                ->where('proposal_id', $proposal->id)->latest('id')->limit(10)->get(['created_at', 'allocations'])
-                ->map(fn ($plan) => ['created_at' => $plan->created_at, 'total' => array_sum(json_decode($plan->allocations, true, flags: JSON_THROW_ON_ERROR))])],
-            'provider_enabled' => \App\Support\ProposalPaymentGateway::enabled(),
-            'provider_payments' => DB::table('proposal_provider_payments')->where('proposal_id', $proposal->id)
-                ->whereNotNull('external_id')->latest('created_at')->get(['id', 'payment_index', 'amount', 'status', 'confirmation_url', 'refunded_amount', 'review_reason']),
-            'summary' => $summary['checkout_available'] ? $this->withPaymentLinks($proposal, $summary) : $summary,
-        ])->header('Cache-Control', 'private, no-store');
-    }
-
-    public function createProviderPayment(Request $request, string $token, int $payment, \App\Support\ProposalPaymentGateway $gateway)
-    {
-        abort_unless($gateway::enabled(), 503);
-        $data = $request->validate(['request_id' => 'required|uuid', 'remaining' => 'required|integer|min:1']);
-        $row = $this->owned($request, $token);
-        $item = $this->serialize($row);
-        abort_unless($row->accepted_at && !$row->archived_at, 422);
-        $this->ensureCurrent($row, $item);
-        $summary = $this->publicPayments($row, $item['snapshot'], false);
-        abort_unless(($summary['schedule'][$payment]['remaining'] ?? null) === (int) $data['remaining'], 409, 'Остаток изменился.');
-
-        DB::table('proposal_provider_payments')->insertOrIgnore([
-            'id' => $data['request_id'], 'proposal_id' => $row->id, 'payment_index' => $payment,
-            'amount' => $data['remaining'], 'status' => 'creating', 'created_at' => now(),
-        ]);
-        $attempt = DB::table('proposal_provider_payments')->find($data['request_id']);
-        abort_unless((int) $attempt->proposal_id === (int) $row->id && (int) $attempt->payment_index === $payment
-            && (int) $attempt->amount === (int) $data['remaining'], 409);
-        if (!$attempt->external_id) {
-            $remote = $gateway->create($attempt, $row);
-            $url = $remote['confirmation']['confirmation_url'] ?? '';
-            abort_unless($gateway::matches($attempt, $remote) && \Illuminate\Support\Str::isUuid($remote['id'] ?? '')
-                && strlen($url) <= 2048 && filter_var($url, FILTER_VALIDATE_URL) && parse_url($url, PHP_URL_SCHEME) === 'https',
-                502, 'Провайдер вернул неожиданные данные.');
-            DB::table('proposal_provider_payments')->where('id', $attempt->id)->whereNull('external_id')->update([
-                'external_id' => $remote['id'], 'confirmation_url' => $url, 'status' => 'pending',
-            ]);
-        }
-
-        return $this->receipts($request, $token);
-    }
-
-    public function syncProviderPayment(Request $request, string $token, string $attemptId)
-    {
-        $row = $this->owned($request, $token);
-        $attempt = DB::table('proposal_provider_payments')->where('proposal_id', $row->id)->whereNotNull('external_id')->find($attemptId);
-        abort_unless($attempt, 404);
-        app(\App\Support\ProposalPaymentSync::class)->sync($attempt, checkRefunds: true);
-
-        return $this->receipts($request, $token);
-    }
-
-    public function providerPaymentStatus(string $token, string $attemptId)
-    {
-        $row = $this->find($token);
-        $attempt = DB::table('proposal_provider_payments')->where('proposal_id', $row->id)
-            ->find($attemptId, ['status', 'amount', 'refunded_amount']);
-        abort_unless($attempt, 404);
-
-        $status = $attempt->status;
-        if ($status === 'recorded' && $attempt->refunded_amount > 0) {
-            $status = (int) $attempt->refunded_amount === (int) $attempt->amount ? 'refunded' : 'partially_refunded';
-        }
-
-        return response()->json(['status' => $status])->header('Cache-Control', 'private, no-store');
-    }
-
-    public function reconcilePayments(Request $request, string $token)
-    {
-        $data = $request->validate([
-            'request_id' => 'required|uuid',
-            'allocations' => 'present|array|list|max:12',
-            'allocations.*' => 'required|integer|min:0|max:40000000000000',
-        ]);
-        DB::transaction(function () use ($request, $token, $data) {
-            $row = $this->owned($request, $token, true);
-            $item = $this->serialize($row);
-            abort_unless($row->accepted_at && !$row->archived_at, 422);
-            $this->ensureCurrent($row, $item);
-            $allocations = array_map('intval', $data['allocations']);
-            $existing = DB::table('proposal_payment_plans')->where('request_id', $data['request_id'])->first();
-            if ($existing) {
-                abort_unless((int) $existing->proposal_id === (int) $row->id
-                    && json_decode($existing->allocations, true, flags: JSON_THROW_ON_ERROR) === $allocations, 409);
-
-                return;
-            }
-
-            $sources = \App\Support\ProposalPaymentHistory::sources($row, $item['snapshot']);
-            $paid = DB::table('proposal_receipts')->where('proposal_id', $row->id)->whereNull('voided_at')
-                ->selectRaw('payment_index, SUM(amount) AS paid')->groupBy('payment_index')->pluck('paid', 'payment_index')->all();
-            $schedule = \App\Support\ProposalPaymentHistory::paymentSummary($item['snapshot'], $paid)['schedule'];
-            if ($allocations !== []) {
-                abort_unless(count($allocations) === count($schedule) && $sources
-                    && array_sum($allocations) <= array_sum($sources), 422, 'Распределение превышает сумму прежних поступлений.');
-                foreach ($allocations as $index => $amount) {
-                    abort_if($amount > $schedule[$index]['remaining'], 422, 'Сумма превышает остаток платежа.');
-                }
-            }
-
-            DB::table('proposal_payment_plans')->insert([
-                'proposal_id' => $row->id, 'user_id' => $request->user()->id,
-                'request_id' => $data['request_id'], 'sources' => json_encode($sources, JSON_THROW_ON_ERROR),
-                'allocations' => json_encode($allocations, JSON_THROW_ON_ERROR), 'created_at' => now(),
-            ]);
-            DB::table('proposal_payment_links')->where('proposal_id', $row->id)->delete();
-        }, 3);
-
-        return $this->receipts($request, $token);
-    }
-
-    public function storeReceipt(Request $request, string $token)
-    {
-        $data = $request->validate([
-            'payment_index' => 'required|integer|between:0,11',
-            'paid_on' => 'required|date_format:Y-m-d|before_or_equal:'.today('Europe/Moscow')->toDateString(),
-            'reference' => 'nullable|string|max:120',
-            'amount' => 'required|integer|min:1|max:40000000000000',
-            'request_id' => 'required|uuid',
-        ]);
-        DB::transaction(function () use ($request, $token, $data) {
-            $row = $this->owned($request, $token, true);
-            $this->recordReceipt($row, $data);
-        }, 3);
-
-        return $this->receipts($request, $token);
-    }
-
-    private function recordReceipt(object $row, array $data): void
-    {
-        $recorded = DB::table('proposal_receipts')->where('request_id', $data['request_id'])->first();
-        if ($recorded) {
-            $samePayment = (int) $recorded->proposal_id === (int) $row->id
-                && (int) $recorded->payment_index === (int) $data['payment_index']
-                && (int) $recorded->amount === (int) $data['amount']
-                && $recorded->paid_on === $data['paid_on']
-                && $recorded->reference === ($data['reference'] ?? null);
-            if (!$samePayment) {
-                throw ValidationException::withMessages(['amount' => 'Этот идентификатор уже использован для другого платежа.']);
-            }
-
-            return;
-        }
-        $index = (int) $data['payment_index'];
-        $snapshot = $this->serialize($row)['snapshot'];
-        if (isset($snapshot['base_option'])) {
-            throw ValidationException::withMessages(['amount' => 'Сначала заказчик должен выбрать вариант сметы.']);
-        }
-        $schedule = \App\Support\ProposalPaymentHistory::paymentSummary($snapshot, []);
-        $payment = $schedule['schedule'][$index] ?? null;
-        $paid = DB::table('proposal_receipts')->where('proposal_id', $row->id)->whereNull('voided_at')
-            ->selectRaw('payment_index, SUM(amount) AS paid')->groupBy('payment_index')->pluck('paid', 'payment_index')->all();
-        $history = \App\Support\ProposalPaymentHistory::reconciliation($row, $snapshot);
-        $remaining = $snapshot['total'] - array_sum($paid) - $history['previous'];
-        if ($data['amount'] > $remaining) {
-            throw ValidationException::withMessages(['amount' => 'Сумма превышает остаток по смете с учётом прежних поступлений.']);
-        }
-        $allocation = $history['allocations'][$index] ?? 0;
-        if (!$payment || $data['amount'] > $payment['amount'] - ($paid[$index] ?? 0) - $allocation) {
-            throw ValidationException::withMessages(['amount' => 'Сумма превышает остаток выбранного платежа.']);
-        }
-        DB::table('proposal_receipts')->insert($data + ['proposal_id' => $row->id, 'created_at' => now()]);
-        DB::table('proposal_payment_links')->where('proposal_id', $row->id)->where('payment_index', $index)->delete();
-    }
-
-    public function inspectBankReceipts(Request $request, string $token)
-    {
-        $data = $request->validate(['file' => 'required|file|max:256']);
-        $row = $this->owned($request, $token);
-        $this->ensureCurrent($row, $this->serialize($row));
-        abort_unless($row->accepted_at && !$row->archived_at, 422);
-        $contents = $data['file']->get();
-        $rows = $this->bankRows($row, $contents);
-
-        return response()->json(['checksum' => hash('sha256', $contents), 'rows' => array_values(array_map(
-            fn (array $line) => array_diff_key($line, ['request_id' => true]), $rows,
-        ))])->header('Cache-Control', 'private, no-store');
-    }
-
-    public function applyBankReceipts(Request $request, string $token)
-    {
-        $data = $request->validate(['file' => 'required|file|max:256', 'selection' => 'required|json|max:6000', 'checksum' => 'required|regex:/^[a-f0-9]{64}$/D']);
-        $selection = validator(['rows' => json_decode($data['selection'], true, flags: JSON_THROW_ON_ERROR)], [
-            'rows' => 'required|array|list|min:1|max:100', 'rows.*' => 'required|array:line,payment_index',
-            'rows.*.line' => 'required|integer|min:2|distinct', 'rows.*.payment_index' => 'required|integer|between:0,11',
-        ])->validate()['rows'];
-
-        DB::transaction(function () use ($request, $token, $data, $selection) {
-            DB::table('users')->lockForUpdate()->find($request->user()->id);
-            $row = $this->owned($request, $token, true);
-            $item = $this->serialize($row);
-            $this->ensureCurrent($row, $item);
-            abort_unless($row->accepted_at && !$row->archived_at, 422);
-            abort_if(\App\Support\ProposalPaymentHistory::reconciliation($row, $item['snapshot'])['pending'],
-                422, 'Сначала распределите прежние поступления.');
-            $contents = $data['file']->get();
-            abort_unless(hash_equals(hash('sha256', $contents), $data['checksum']), 409, 'Файл изменился. Повторите предпросмотр.');
-            $rows = $this->bankRows($row, $contents);
-            foreach ($selection as $selected) {
-                $entry = $rows[$selected['line']] ?? null;
-                if (!$entry || !in_array($entry['status'], ['ready', 'duplicate'], true)) {
-                    throw ValidationException::withMessages(['selection' => 'Строка '.$selected['line'].' недоступна для импорта.']);
-                }
-                if ($entry['status'] === 'duplicate' && !DB::table('proposal_receipts')->where('request_id', $entry['request_id'])->exists()) {
-                    throw ValidationException::withMessages(['selection' => 'Выбрана повторяющаяся строка '.$selected['line'].'.']);
-                }
-                $this->recordReceipt($row, [
-                    'payment_index' => $selected['payment_index'], 'amount' => $entry['amount'],
-                    'paid_on' => $entry['date'], 'reference' => 'Банк: '.$entry['id'], 'request_id' => $entry['request_id'],
-                ]);
-            }
-        }, 3);
-
-        return $this->receipts($request, $token);
-    }
-
-    public function inspectBankBatch(Request $request)
-    {
-        $data = $request->validate(['file' => 'required|file|max:256']);
-        $contents = $data['file']->get();
-        $owner = $this->owner($request);
-        $rows = \App\Support\BankReceiptCsv::read($contents, $owner, null);
-        $targets = $this->bankTargets($rows, $owner);
-        $payments = [];
-        foreach ($rows as &$entry) {
-            if ($entry['status'] !== 'ready') {
-                continue;
-            }
-
-            $target = $targets[$entry['invoice']] ?? null;
-            if (!$target) {
-                $entry['status'] = $entry['invoice'] === '' ? 'missing_invoice' : 'other_invoice';
-                continue;
-            }
-
-            $proposal = $target['proposal'];
-            $entry['proposal'] = ['number' => $proposal->id, 'title' => $target['snapshot']['title']];
-            $summary = $payments[$proposal->id] ??= $this->publicPayments($proposal, $target['snapshot'], false);
-            $entry['schedule'] = array_values(array_filter(array_map(
-                fn ($payment, $index) => ['index' => $index, 'label' => $payment['label'], 'remaining' => $payment['remaining']],
-                $summary['schedule'], array_keys($summary['schedule']),
-            ), fn ($payment) => $payment['remaining'] >= $entry['amount']));
-            if (!$entry['schedule']) {
-                $entry['status'] = 'needs_review';
-            }
-        }
-        unset($entry);
-
-        return response()->json(['checksum' => hash('sha256', $contents), 'rows' => array_values(array_map(
-            fn (array $entry) => array_diff_key($entry, ['request_id' => true]), $rows,
-        ))])->header('Cache-Control', 'private, no-store');
-    }
-
-    public function applyBankBatch(Request $request)
-    {
-        $data = $request->validate(['file' => 'required|file|max:256', 'selection' => 'required|json|max:6000',
-            'checksum' => 'required|regex:/^[a-f0-9]{64}$/D']);
-        $selection = validator(['rows' => json_decode($data['selection'], true, flags: JSON_THROW_ON_ERROR)], [
-            'rows' => 'required|array|list|min:1|max:100', 'rows.*' => 'required|array:line,payment_index',
-            'rows.*.line' => 'required|integer|min:2|distinct', 'rows.*.payment_index' => 'required|integer|between:0,11',
-        ])->validate()['rows'];
-        $contents = $data['file']->get();
-        abort_unless(hash_equals(hash('sha256', $contents), $data['checksum']), 409, 'Файл изменился. Повторите предпросмотр.');
-
-        $recorded = DB::transaction(function () use ($request, $contents, $selection) {
-            DB::table('users')->lockForUpdate()->find($request->user()->id);
-            $owner = $this->owner($request);
-            $rows = \App\Support\BankReceiptCsv::read($contents, $owner, null);
-            $selected = array_intersect_key($rows, array_flip(array_column($selection, 'line')));
-            $targets = $this->bankTargets($selected, $owner, true);
-            $count = 0;
-            foreach ($selection as $item) {
-                $entry = $rows[$item['line']] ?? null;
-                if (!$entry || !in_array($entry['status'], ['ready', 'duplicate'], true)) {
-                    throw ValidationException::withMessages(['selection' => 'Строка '.$item['line'].' недоступна для импорта.']);
-                }
-                $target = $targets[$entry['invoice']] ?? null;
-                if (!$target) {
-                    throw ValidationException::withMessages(['selection' => 'Для строки '.$item['line'].' нужен актуальный счёт.']);
-                }
-                $proposal = $target['proposal'];
-                abort_if(\App\Support\ProposalPaymentHistory::reconciliation($proposal, $target['snapshot'])['pending'],
-                    422, 'Сначала распределите прежние поступления в КП № '.$proposal->id.'.');
-                $exists = DB::table('proposal_receipts')->where('request_id', $entry['request_id'])->exists();
-                if ($entry['status'] === 'duplicate' && !$exists) {
-                    throw ValidationException::withMessages(['selection' => 'Выбрана повторяющаяся строка '.$entry['line'].'.']);
-                }
-                $this->recordReceipt($proposal, [
-                    'payment_index' => $item['payment_index'], 'amount' => $entry['amount'], 'paid_on' => $entry['date'],
-                    'reference' => 'Банк: '.$entry['id'], 'request_id' => $entry['request_id'],
-                ]);
-                $count += (int) !$exists;
-            }
-
-            return $count;
-        }, 3);
-
-        return response()->json(['recorded' => $recorded]);
-    }
-
-    private function bankTargets(array $rows, string $owner, bool $lock = false): array
-    {
-        $ids = [];
-        foreach ($rows as $entry) {
-            if (preg_match('/^INV-([0-9]{6,12})$/D', $entry['invoice'], $matches)
-                && $this->invoiceNumber((int) $matches[1]) === $entry['invoice']) {
-                $ids[] = (int) $matches[1];
-            }
-        }
-
-        $invoices = DB::table('proposal_invoices')->whereIntegerInRaw('id', $ids)->whereNull('cancelled_at')->get(['id', 'proposal_id']);
-        $query = DB::table('proposals')->where('owner', $owner)->whereIntegerInRaw('id', $invoices->pluck('proposal_id'))
-            ->whereNotNull('accepted_at')->whereNull('archived_at')->whereNull('withdrawn_at')->orderBy('id');
-        $proposals = ($lock ? $query->lockForUpdate() : $query)->get()->keyBy('id');
-        if ($lock) {
-            $invoices = DB::table('proposal_invoices')->whereIntegerInRaw('id', $ids)->whereNull('cancelled_at')->get(['id', 'proposal_id']);
-        }
-        $targets = [];
-        foreach ($invoices as $invoice) {
-            $proposal = $proposals->get($invoice->proposal_id);
-            if ($proposal) {
-                $item = $this->serialize($proposal);
-                if (!$this->replacement($proposal, $item)) {
-                    $targets[$this->invoiceNumber($invoice->id)] = ['proposal' => $proposal, 'snapshot' => $item['snapshot']];
-                }
-            }
-        }
-
-        return $targets;
-    }
-
-    private function bankRows(object $row, string $contents): array
-    {
-        $invoices = DB::table('proposal_invoices')->where('proposal_id', $row->id)->whereNull('cancelled_at')
-            ->pluck('id')->map(fn ($id) => $this->invoiceNumber($id))->all();
-
-        return \App\Support\BankReceiptCsv::read($contents, $row->owner, $invoices);
-    }
-
-    public function voidReceipt(Request $request, string $token, int $receipt)
-    {
-        DB::transaction(function () use ($request, $token, $receipt) {
-            $row = $this->owned($request, $token, true);
-            $query = DB::table('proposal_receipts')->where('proposal_id', $row->id)->where('id', $receipt);
-            $entry = $query->first(['payment_index', 'voided_at']);
-            abort_unless($entry, 404);
-            if (!$entry->voided_at) {
-                $query->update(['voided_at' => now()]);
-                DB::table('proposal_payment_links')->where('proposal_id', $row->id)
-                    ->where('payment_index', $entry->payment_index)->delete();
-            }
-        }, 3);
-
-        return $this->receipts($request, $token);
-    }
-
     public function recordView(Request $request, string $token)
     {
-        $row = $this->find($token);
-        if ($row->owner !== $this->owner($request) && !$row->withdrawn_at && !$row->archived_at) {
+        $row = ProposalAccess::find($token);
+        if ($row->owner !== ProposalAccess::owner($request) && !$row->withdrawn_at && !$row->archived_at) {
             DB::table('proposals')->where('id', $row->id)->whereNull('first_viewed_at')
                 ->whereNull('withdrawn_at')->whereNull('archived_at')->update(['first_viewed_at' => now()]);
         }
@@ -1027,276 +627,6 @@ class ProposalController extends Controller
         return response()->noContent();
     }
 
-    public function sendEmail(Request $request, string $token)
-    {
-        $data = $request->validate(['email' => 'required|email:rfc|max:254']);
-        $row = $this->owned($request, $token);
-        abort_if($row->withdrawn_at || $row->archived_at, 422, 'Предложение уже недоступно для отправки.');
-        $this->ensureCurrent($row, $this->serialize($row));
-        abort_if(!$row->accepted_at && $this->serialize($row)['expired'], 422, 'Срок действия предложения истёк.');
-        $attempt = DB::table('proposal_email_attempts')->insertGetId([
-            'proposal_id' => $row->id, 'status' => 'queued', 'created_at' => now(),
-        ]);
-        try {
-            \App\Jobs\SendProposalEmail::dispatch((int) $row->id, $data['email'], $attempt);
-        } catch (\Throwable $failure) {
-            DB::table('proposal_email_attempts')->where('id', $attempt)->update(['status' => 'failed']);
-            throw $failure;
-        }
-
-        DB::table('proposal_contact_tasks')->where('proposal_id', $row->id)->delete();
-
-        return response()->json(['queued' => true], 202);
-    }
-
-    public function savePaymentLink(Request $request, string $token, int $payment)
-    {
-        $data = $request->validate(['url' => 'present|nullable|url:https|max:2048', 'remaining' => 'required|integer|min:1']);
-        DB::transaction(function () use ($request, $token, $payment, $data) {
-            $row = $this->owned($request, $token, true);
-            abort_unless($row->accepted_at && !$row->archived_at, 422, 'Сначала согласуйте предложение.');
-            $this->ensureCurrent($row, $this->serialize($row));
-            $summary = $this->publicPayments($row, $this->serialize($row)['snapshot'], false);
-            abort_if($summary['requires_reconciliation'], 422, 'В предыдущих версиях есть оплаты. Сверьте остаток вручную.');
-            $current = $summary['schedule'][$payment] ?? null;
-            abort_unless($current && $current['remaining'] === (int) $data['remaining'], 409, 'Остаток изменился. Обновите оплаты.');
-            $key = ['proposal_id' => $row->id, 'payment_index' => $payment];
-            if (empty($data['url'])) {
-                DB::table('proposal_payment_links')->where($key)->delete();
-            } else {
-                DB::table('proposal_payment_links')->upsert([$key + [
-                    'url' => $data['url'], 'remaining' => $data['remaining'],
-                ]], ['proposal_id', 'payment_index'], ['url', 'remaining']);
-            }
-        }, 3);
-
-        return response()->noContent();
-    }
-
-    public function paymentDocument(string $token, int $payment)
-    {
-        $row = $this->find($token);
-        abort_unless($row->accepted_at && !$row->archived_at, 404);
-        $proposal = $this->serialize($row);
-        $snapshot = $proposal['snapshot'];
-        $summary = $this->publicPayments($row, $snapshot, false);
-        abort_if($summary['requires_reconciliation'], 422, 'В предыдущих версиях есть оплаты. Уточните остаток у подрядчика.');
-        $entry = $summary['schedule'][$payment] ?? null;
-        abort_unless($entry && $entry['remaining'] > 0, 404);
-        $this->ensureCurrent($row, $proposal);
-        abort_if(empty($snapshot['sender_details']), 422, 'Подрядчику нужно указать платёжные реквизиты.');
-        return $this->renderPaymentPdf('estimate-payment-pdf', compact('snapshot', 'entry', 'row', 'payment'),
-            'payment-'.$row->id.'-'.($payment + 1).'.pdf');
-    }
-
-    public function issueInvoice(Request $request, string $token)
-    {
-        $data = $request->validate(['request_id' => 'required|uuid', 'remaining' => 'required|integer|min:1']);
-        DB::transaction(function () use ($request, $token, $data) {
-            $row = $this->owned($request, $token, true);
-            $previous = DB::table('proposal_invoices')->where('request_id', $data['request_id'])->first();
-            if ($previous) {
-                abort_unless((int) $previous->proposal_id === (int) $row->id
-                    && json_decode($previous->summary, true, flags: JSON_THROW_ON_ERROR)['remaining'] === (int) $data['remaining'], 409);
-
-                return;
-            }
-
-            [$snapshot, $summary] = $this->invoiceData($row);
-            abort_unless($summary['remaining'] === (int) $data['remaining'], 409, 'Остаток изменился. Обновите оплаты.');
-            abort_if(DB::table('proposal_invoices')->where('proposal_id', $row->id)->whereNull('cancelled_at')->exists(),
-                409, 'На эту редакцию уже выпущен счёт. Сначала отмените его, если нужен новый.');
-            DB::table('proposal_invoices')->insert([
-                'proposal_id' => $row->id, 'request_id' => $data['request_id'], 'issued_on' => today('Europe/Moscow')->toDateString(),
-                'snapshot' => json_encode($snapshot, JSON_THROW_ON_ERROR), 'summary' => json_encode($summary, JSON_THROW_ON_ERROR),
-            ]);
-        }, 3);
-
-        return $this->receipts($request, $token);
-    }
-
-    public function cancelInvoice(Request $request, string $token, int $invoice)
-    {
-        DB::transaction(function () use ($request, $token, $invoice) {
-            $row = $this->owned($request, $token, true);
-            $query = DB::table('proposal_invoices')->where('proposal_id', $row->id)->where('id', $invoice);
-            abort_unless((clone $query)->exists(), 404);
-            $query->whereNull('cancelled_at')->update(['cancelled_at' => now()]);
-        }, 3);
-
-        return $this->receipts($request, $token);
-    }
-
-    public function shareInvoice(Request $request, string $token, int $invoice)
-    {
-        $code = DB::transaction(function () use ($request, $token, $invoice) {
-            $row = $this->owned($request, $token, true);
-            $stored = DB::table('proposal_invoices')->where('proposal_id', $row->id)->whereNull('cancelled_at')->find($invoice);
-            abort_unless($stored, 404);
-            abort_unless($row->accepted_at && !$row->archived_at && !$row->withdrawn_at, 422);
-            $this->ensureCurrent($row, $this->serialize($row));
-            DB::table('proposal_invoice_shares')->where('invoice_id', $invoice)->whereNull('revoked_at')
-                ->update(['revoked_at' => now()]);
-            $code = bin2hex(random_bytes(32));
-            DB::table('proposal_invoice_shares')->insert([
-                'invoice_id' => $invoice, 'token_hash' => hash('sha256', $code), 'created_at' => now(),
-            ]);
-
-            return $code;
-        }, 3);
-
-        return response()->json(['url' => route('invoice.client', ['code' => $code], false)])
-            ->header('Cache-Control', 'private, no-store');
-    }
-
-    public function revokeInvoiceShare(Request $request, string $token, int $invoice)
-    {
-        DB::transaction(function () use ($request, $token, $invoice) {
-            $row = $this->owned($request, $token, true);
-            abort_unless(DB::table('proposal_invoices')->where('proposal_id', $row->id)->where('id', $invoice)->exists(), 404);
-            DB::table('proposal_invoice_shares')->where('invoice_id', $invoice)->whereNull('revoked_at')
-                ->update(['revoked_at' => now()]);
-        }, 3);
-
-        return response()->noContent();
-    }
-
-    public function clientInvoice(string $code)
-    {
-        [$row, $invoice, $unavailable] = $this->sharedInvoice($code);
-        $data = ['unavailable' => $unavailable, 'pdfPath' => route('invoice.client.pdf', ['code' => $code], false)];
-        if (!$unavailable) {
-            $snapshot = json_decode($invoice->snapshot, true, flags: JSON_THROW_ON_ERROR);
-            $issued = json_decode($invoice->summary, true, flags: JSON_THROW_ON_ERROR);
-            $current = $this->publicPayments($row, $snapshot, false);
-            $data += [
-                'number' => $this->invoiceNumber($invoice->id), 'title' => $snapshot['title'],
-                'issuedOn' => \Illuminate\Support\Carbon::parse($invoice->issued_on)->format('d.m.Y'),
-                'issuedAmount' => $issued['remaining'], 'remaining' => $current['remaining'],
-                'rubles' => fn (int $cents) => number_format($cents / 100, 2, ',', ' ').' руб.',
-            ];
-        }
-
-        return response()->view('estimate-invoice-share', $data, $unavailable ? 410 : 200, [
-            'Cache-Control' => 'private, no-store', 'Referrer-Policy' => 'no-referrer', 'X-Robots-Tag' => 'noindex',
-        ]);
-    }
-
-    public function clientInvoicePdf(string $code)
-    {
-        [$row, $invoice, $unavailable] = $this->sharedInvoice($code);
-        abort_if($unavailable, 410);
-
-        return $this->storedInvoicePdf($row, $invoice)->header('Referrer-Policy', 'no-referrer')->header('X-Robots-Tag', 'noindex');
-    }
-
-    private function sharedInvoice(string $code): array
-    {
-        $share = DB::table('proposal_invoice_shares')->where('token_hash', hash('sha256', $code))->first();
-        abort_unless($share, 404);
-        $invoice = DB::table('proposal_invoices')->find($share->invoice_id);
-        abort_unless($invoice, 404);
-        $row = DB::table('proposals')->find($invoice->proposal_id);
-        abort_unless($row, 404);
-        $reason = match (true) {
-            $invoice->cancelled_at !== null => 'Подрядчик отменил счёт.',
-            $share->revoked_at !== null => 'Подрядчик отозвал ссылку.',
-            !$row->accepted_at || $row->archived_at || $row->withdrawn_at || $this->replacement($row, $this->serialize($row)) !== null
-                => 'Смета больше не доступна для оплаты по этому счёту.',
-            default => null,
-        };
-
-        return [$row, $invoice, $reason];
-    }
-
-    public function downloadInvoice(Request $request, string $token, int $invoice)
-    {
-        $row = $this->owned($request, $token);
-        $stored = DB::table('proposal_invoices')->where('proposal_id', $row->id)->find($invoice);
-        abort_unless($stored, 404);
-
-        return $this->storedInvoicePdf($row, $stored);
-    }
-
-    private function storedInvoicePdf(object $row, object $stored)
-    {
-        $snapshot = json_decode($stored->snapshot, true, flags: JSON_THROW_ON_ERROR);
-        $summary = json_decode($stored->summary, true, flags: JSON_THROW_ON_ERROR);
-        $issuedOn = \Illuminate\Support\Carbon::parse($stored->issued_on)->format('d.m.Y');
-        $number = $this->invoiceNumber($stored->id);
-        $rubles = fn (int $cents) => number_format($cents / 100, 2, ',', ' ').' руб.';
-
-        return $this->renderPaymentPdf('estimate-invoice-draft', compact('row', 'snapshot', 'summary', 'issuedOn', 'number', 'rubles'),
-            strtolower($number).'.pdf');
-    }
-
-    private function invoiceNumber(int $id): string
-    {
-        return 'INV-'.str_pad((string) $id, 6, '0', STR_PAD_LEFT);
-    }
-
-    public function invoiceDraft(Request $request, string $token)
-    {
-        $row = $this->owned($request, $token);
-        [$snapshot, $summary] = $this->invoiceData($row);
-        $issuedOn = today('Europe/Moscow')->format('d.m.Y');
-        $rubles = fn (int $cents) => number_format($cents / 100, 2, ',', ' ').' руб.';
-
-        return $this->renderPaymentPdf('estimate-invoice-draft', compact('row', 'snapshot', 'summary', 'issuedOn', 'rubles'),
-            'invoice-draft-'.$row->id.'.pdf');
-    }
-
-    private function invoiceData(object $row): array
-    {
-        abort_unless($row->accepted_at && !$row->archived_at && !$row->withdrawn_at, 404);
-        $proposal = $this->serialize($row);
-        $this->ensureCurrent($row, $proposal);
-        $snapshot = $proposal['snapshot'];
-        $summary = $this->publicPayments($row, $snapshot, false);
-        abort_if($summary['requires_reconciliation'], 422, 'Распределите поступления по актуальному графику.');
-        abort_unless($summary['remaining'] > 0, 422, 'Смета полностью оплачена.');
-        abort_if(blank($snapshot['sender_details'] ?? null), 422, 'Укажите реквизиты подрядчика.');
-
-        return [$snapshot, $summary];
-    }
-
-    private function renderPaymentPdf(string $template, array $data, string $filename)
-    {
-        $pdf = new Dompdf(new Options(['defaultFont' => 'DejaVu Sans', 'isRemoteEnabled' => false]));
-        $pdf->setPaper('A4');
-        $pdf->loadHtml(view($template, $data)->render(), 'UTF-8');
-        $pdf->render();
-
-        return response($pdf->output(), 200, [
-            'Content-Type' => 'application/pdf',
-            'Content-Disposition' => 'attachment; filename="'.$filename.'"',
-            'Cache-Control' => 'private, no-store',
-        ]);
-    }
-
-    private function publicPayments(object $row, array $snapshot, bool $includeLinks = true): array
-    {
-        $paid = DB::table('proposal_receipts')->where('proposal_id', $row->id)->whereNull('voided_at')
-            ->selectRaw('payment_index, SUM(amount) AS paid')->groupBy('payment_index')->pluck('paid', 'payment_index');
-        $summary = \App\Support\ProposalPaymentHistory::reconciledSummary($row, $snapshot, $paid->all());
-
-        return $includeLinks && !$summary['requires_reconciliation'] ? $this->withPaymentLinks($row, $summary) : $summary;
-    }
-
-
-    private function withPaymentLinks(object $row, array $summary): array
-    {
-        $links = DB::table('proposal_payment_links')->where('proposal_id', $row->id)->get()->keyBy('payment_index');
-        foreach ($summary['schedule'] as $index => &$payment) {
-            $link = $links->get($index);
-            if ($link && (int) $link->remaining === $payment['remaining'] && $payment['remaining'] > 0) {
-                $payment['checkout_url'] = $link->url;
-            }
-        }
-        unset($payment);
-
-        return $summary;
-    }
 
 
     private function costsFor(\Illuminate\Support\Collection $ids): \Illuminate\Support\Collection
@@ -1318,17 +648,6 @@ class ProposalController extends Controller
 
         return ['revenue' => $revenue, 'cost' => $cost, 'profit' => $profit,
             'percent' => $revenue > 0 ? round($profit * 100 / $revenue, 2) : null];
-    }
-
-    private function owned(Request $request, string $token, bool $lock = false): object
-    {
-        $query = DB::table('proposals')->where('share_token', $token)->where('owner', $this->owner($request));
-        if ($lock) {
-            $query->lockForUpdate();
-        }
-        $row = $query->first();
-        abort_unless($row, 404, 'Предложение не найдено.');
-        return $row;
     }
 
     public function download(Request $request, string $token)
@@ -1370,7 +689,7 @@ class ProposalController extends Controller
 
     private function proposalForDownload(Request $request, string $token): array
     {
-        $proposal = $this->serialize($this->find($token));
+        $proposal = $this->serialize(ProposalAccess::find($token));
         if ($request->query('variant') === 'base' && isset($proposal['snapshot']['base_option'])) {
             $proposal['snapshot'] = $proposal['snapshot']['base_option'];
         }
@@ -1378,33 +697,12 @@ class ProposalController extends Controller
         return $proposal;
     }
 
-    private function find(string $token): object
-    {
-        $proposal = DB::table('proposals')->where('share_token', $token)->first();
-        abort_if($proposal === null, 404, 'Предложение не найдено.');
-
-        return $proposal;
-    }
-
-    private function owner(Request $request): string
-    {
-        if ($request->user()) {
-            return 'user:'.$request->user()->id;
-        }
-        if (!$request->session()->has('proposal_owner')) {
-            $request->session()->put('proposal_owner', bin2hex(random_bytes(32)));
-        }
-
-        return $request->session()->get('proposal_owner');
-    }
-
     private function serialize(object $row, bool $includeAgreement = false): array
     {
         $snapshot = json_decode($row->snapshot, true, flags: JSON_THROW_ON_ERROR);
         $agreement = $snapshot['_offered_variants'] ?? null;
         unset($snapshot['_offered_variants']);
-        $validUntil = $snapshot['valid_until'] ?? null;
-        $expired = $validUntil !== null && $validUntil < today('Europe/Moscow')->toDateString();
+        $expired = ProposalAccess::isExpired($snapshot);
 
         return [
             'id' => $row->id,

@@ -318,6 +318,7 @@ class ProposalAuditTest extends TestCase
 
     public function test_invoice_share_is_separate_revocable_and_tracks_current_balance(): void
     {
+        $this->freezeSecond();
         $owner = User::factory()->create();
         $item = $this->actingAs($owner)->publish(['sender_details' => 'Private bank details']);
         $path = '/api/proposals/'.$item['token'];
@@ -343,6 +344,22 @@ class ProposalAuditTest extends TestCase
         $this->publish(['revision_of' => $item['id']]);
         $this->get($third)->assertGone();
         $this->get($third.'/pdf')->assertGone();
+    }
+
+    public function test_invoice_link_expires_for_both_page_and_pdf(): void
+    {
+        $this->freezeSecond();
+        $item = $this->actingAs(User::factory()->create())->publish(['sender_details' => 'Bank details']);
+        $path = '/api/proposals/'.$item['token'];
+        $this->postJson($path.'/accept', ['name' => 'Customer'])->assertOk();
+        $invoice = $this->postJson($path.'/invoices', ['request_id' => (string) Str::uuid(), 'remaining' => 10000])
+            ->assertOk()->json('invoices.0.id');
+        $link = $this->postJson($path.'/invoices/'.$invoice.'/share')->assertOk()->json('url');
+        $this->travel(29)->days();
+        $this->get($link)->assertOk();
+        $this->travel(1)->days();
+        $this->get($link)->assertGone()->assertSee('Срок ссылки истёк');
+        $this->get($link.'/pdf')->assertGone();
     }
 
     public function test_batch_bank_import_matches_multiple_owner_invoices_and_can_be_replayed(): void
@@ -378,6 +395,113 @@ class ProposalAuditTest extends TestCase
         $apply([2,3])->assertOk()->assertJsonPath('recorded', 2);
         $apply([2,3])->assertOk()->assertJsonPath('recorded', 0);
         $this->assertDatabaseCount('proposal_receipts', 2);
+    }
+
+
+
+    public function test_receipt_register_filters_by_owner_and_date_and_escapes_spreadsheet_formulas(): void
+    {
+        $this->freezeSecond();
+        $owner = User::factory()->create();
+        $this->actingAs($owner);
+        $item = $this->publish();
+        $date = today('Europe/Moscow')->toDateString();
+        $url = '/api/proposals/'.$item['token'];
+        $this->postJson($url.'/accept', ['name' => 'Customer'])->assertOk();
+        $receipt = ['request_id' => (string) Str::uuid(), 'payment_index' => 0, 'amount' => 1234,
+            'paid_on' => $date, 'reference' => '=1+2'];
+        $record = $this->postJson($url.'/receipts', $receipt)->assertOk()->json('rows.0.id');
+        $this->postJson($url.'/receipts/'.$record.'/void')->assertOk();
+        $this->postJson($url.'/receipts', array_replace($receipt, [
+            'request_id' => (string) Str::uuid(), 'paid_on' => today('Europe/Moscow')->subDay()->toDateString(),
+            'reference' => 'Out of period',
+        ]))->assertOk();
+        \Illuminate\Support\Facades\DB::table('proposal_provider_payments')->insert([
+            'id' => (string) Str::uuid(), 'proposal_id' => $item['id'], 'payment_index' => 0,
+            'amount' => 9999, 'status' => 'recorded', 'created_at' => now(),
+        ]);
+        $foreign = $this->actingAs(User::factory()->create())->publish();
+        $other = '/api/proposals/'.$foreign['token'];
+        $this->postJson($other.'/accept', ['name' => 'Customer'])->assertOk();
+        $this->postJson($other.'/receipts', array_replace($receipt, [
+            'request_id' => (string) Str::uuid(), 'reference' => 'Other workspace',
+        ]))->assertOk();
+
+        $csv = $this->actingAs($owner)->get('/api/receipt-register.csv?from='.$date.'&to='.$date)
+            ->assertOk()->assertHeader('Content-Type', 'text/csv; charset=UTF-8')->streamedContent();
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $csv);
+        $this->assertStringContainsString("12,34;Аннулировано;'=1+2", $csv);
+        $this->assertStringNotContainsString('Out of period', $csv);
+        $this->assertStringNotContainsString('Other workspace', $csv);
+        $this->assertStringNotContainsString('99,99', $csv);
+        $this->getJson('/api/receipt-register.csv?from=2020-01-01&to='.$date)->assertUnprocessable();
+    }
+
+    public function test_invoice_email_retries_preserve_previous_link_and_reminder_uses_current_balance(): void
+    {
+        $this->freezeSecond();
+        config(['mail.default' => 'array']);
+        $owner = User::factory()->create();
+        $this->actingAs($owner);
+        $item = $this->publish(['sender_details' => 'Bank details']);
+        $url = '/api/proposals/'.$item['token'];
+        $this->postJson($url.'/accept', ['name' => 'Customer'])->assertOk();
+        $invoice = $this->postJson($url.'/invoices', ['request_id' => (string) Str::uuid(), 'remaining' => 10000])
+            ->assertOk()->json('invoices.0.id');
+        $endpoint = $url.'/invoices/'.$invoice;
+        $firstLink = $this->postJson($endpoint.'/share')->assertOk()->json('url');
+
+        $payload = ['email' => 'invoice@example.test', 'kind' => 'invoice', 'request_id' => (string) Str::uuid()];
+        $this->actingAs(User::factory()->create())->postJson($endpoint.'/email', $payload)->assertNotFound();
+        $this->actingAs($owner)->postJson($endpoint.'/email', $payload)->assertAccepted()->assertJsonPath('status', 'sent');
+        $this->postJson($endpoint.'/email', $payload)->assertAccepted();
+        $this->postJson($endpoint.'/email', array_replace($payload, ['email' => 'different@example.test']))->assertConflict();
+        $this->assertDatabaseCount('invoice_email_attempts', 1);
+$this->get($firstLink)->assertOk();
+        $messages = \Illuminate\Support\Facades\Mail::mailer()->getSymfonyTransport();
+        if ($messages instanceof \Illuminate\Mail\Transport\ArrayTransport) {
+            $body = $messages->messages()->last()->getOriginalMessage()->getTextBody();
+            preg_match('~(/invoice/[a-f0-9]{64})~', $body, $link);
+            $this->assertNotEmpty($link[1]);
+            $newLink = $this->postJson($endpoint.'/share')->assertOk()->json('url');
+            $this->get($firstLink)->assertGone();
+            $this->get($newLink)->assertOk();
+            $this->get($link[1])->assertOk();
+            $this->get($link[1].'/pdf')->assertOk();
+        }
+
+        $this->postJson($url.'/receipts', ['request_id' => (string) Str::uuid(), 'amount' => 1250,
+            'payment_index' => 0, 'paid_on' => today('Europe/Moscow')->toDateString()])->assertOk();
+        $this->postJson($endpoint.'/email', ['email' => 'reminder@example.test', 'kind' => 'reminder',
+            'request_id' => (string) Str::uuid()])->assertAccepted()->assertJsonPath('status', 'sent');
+        $this->postJson($endpoint.'/email', ['email' => 'another@example.test', 'kind' => 'reminder',
+            'request_id' => (string) Str::uuid()])->assertTooManyRequests()->assertHeader('Retry-After', '86400');
+        $this->travel(24)->hours();
+        $this->postJson($endpoint.'/email', ['email' => 'another@example.test', 'kind' => 'reminder',
+            'request_id' => (string) Str::uuid()])->assertAccepted();
+        $this->getJson($url.'/receipts')->assertOk()->assertJsonPath('invoices.0.email_status', 'sent')
+            ->assertJsonPath('invoices.0.reminder_status', 'sent');
+    }
+
+    public function test_revoked_invoice_link_cancels_queued_mail_without_smtp(): void
+    {
+        \Illuminate\Support\Facades\Bus::fake([\App\Jobs\SendInvoiceEmail::class]);
+        \Illuminate\Support\Facades\Mail::shouldReceive('raw')->never();
+        $this->actingAs(User::factory()->create());
+        $item = $this->publish(['sender_details' => 'Bank details']);
+        $url = '/api/proposals/'.$item['token'];
+        $this->postJson($url.'/accept', ['name' => 'Customer'])->assertOk();
+        $invoice = $this->postJson($url.'/invoices', ['request_id' => (string) Str::uuid(), 'remaining' => 10000])
+            ->assertOk()->json('invoices.0.id');
+        $endpoint = $url.'/invoices/'.$invoice;
+        $this->postJson($endpoint.'/email', ['email' => 'invoice@example.test', 'kind' => 'reminder',
+            'request_id' => (string) Str::uuid()])->assertAccepted()->assertJsonPath('status', 'queued');
+        $this->deleteJson($endpoint.'/share')->assertNoContent();
+
+        $job = \Illuminate\Support\Facades\Bus::dispatched(\App\Jobs\SendInvoiceEmail::class)->first();
+        $job->handle();
+        $job->handle();
+        $this->assertDatabaseHas('invoice_email_attempts', ['id' => $job->attemptId, 'status' => 'cancelled']);
     }
 
     public function test_insights_filter_by_owner_and_cohort_and_median_for_real_receipts(): void
@@ -418,7 +542,7 @@ class ProposalAuditTest extends TestCase
         $this->getJson('/api/estimate-operations')->assertUnauthorized();
         $owner = User::factory()->create();
         $item = $this->actingAs($owner)->publish();
-        $this->postJson('/api/proposals/'.$item['token'].'/email', ['email' => 'customer@example.test'])->assertAccepted();
+        $this->postJson('/api/proposals/'.$item['token'].'/email', ['email' => 'customer@example.test', 'request_id' => (string) Str::uuid()])->assertAccepted();
         $this->artisan('estimate:check-worker')->assertSuccessful();
         $this->artisan('estimate:check-worker')->assertSuccessful();
         \Illuminate\Support\Facades\Bus::assertDispatchedTimes(\App\Jobs\EstimateWorkerCheck::class, 1);
