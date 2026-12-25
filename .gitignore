@@ -34,3 +34,7 @@ Thumbs.db
 /storage/framework/telegram-demo/
 
 /.playwright-cli/
+
+/bootstrap/backup.local.php
+/PROJECT-MAP.md
+/db-safety/

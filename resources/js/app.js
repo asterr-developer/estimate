@@ -558,9 +558,7 @@ createApp({
         };
 
         async function loadWorkspace() {
-            const kinds = Object.keys(emptyRecords());
-            const lists = await Promise.all(kinds.map(kind => api('/workspace/' + kind)));
-            records.value = Object.fromEntries(kinds.map((kind, index) => [kind, lists[index]]));
+            records.value = await api('/workspace');
         }
 
         function openLinkedDraft() {
@@ -572,16 +570,15 @@ createApp({
             }
         }
 
-        const session = api('/session').then(result => {
+        const session = api('/session?workspace=1').then(result => {
             user.value = result.user;
             csrf = result.token;
             if (user.value) {
                 draft.value = blankDraft();
-                return loadWorkspace().then(() => {
-                    const profile = records.value.contractors[0];
-                    if (profile && !draft.value.sender) selectContractor(profile.id);
-                    openLinkedDraft();
-                });
+                records.value = result.workspace;
+                const profile = records.value.contractors[0];
+                if (profile && !draft.value.sender) selectContractor(profile.id);
+                openLinkedDraft();
             }
         }).catch(failure => { error.value = failure.message; }).finally(() => { sessionReady.value = true; });
 
@@ -1256,8 +1253,9 @@ createApp({
             }
             return entries.sort((a, b) => a.at.localeCompare(b.at));
         }
-        const dateTime = value => new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short',
-            timeZone: 'Europe/Moscow' }).format(new Date(value.replace(' ', 'T') + 'Z'));
+        const dateFormatter = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'short', timeStyle: 'short',
+            timeZone: 'Europe/Moscow' });
+        const dateTime = value => dateFormatter.format(new Date(value.replace(' ', 'T') + 'Z'));
 
         return { insights, insightsPeriod, insightsError, loadInsights, durationLabel,
             batchDialog, batchFile, batchPreview, batchStages, batchResult, openBankBatch, setBatchFile, inspectBankBatch, applyBankBatch, downloadBankExceptions,

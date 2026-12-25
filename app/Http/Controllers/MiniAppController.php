@@ -18,7 +18,7 @@ class MiniAppController extends Controller
         $owner = $this->owner();
         return response()->json([
             'name' => $visitor['name'], 'catalog' => $this->catalog($owner),
-            'requests' => $this->threads($owner, $visitor['key']),
+            'requests' => $request->boolean('catalog_only') ? [] : $this->threads($owner, $visitor['key']),
         ])->header('Cache-Control', 'private, no-store');
     }
 
@@ -173,7 +173,11 @@ class MiniAppController extends Controller
             ->where('r.user_id', $owner)->when($visitor, fn ($query) => $query->where('r.visitor', $visitor))
             ->select('r.id', 'r.customer', 'r.draft_id', 'r.subject', 'r.items', 'r.created_at', 'r.updated_at', 'p.share_token')
             ->latest('r.updated_at')->orderByDesc('r.id')->limit(40)->get();
-        $messages = DB::table('mini_messages')->whereIn('mini_request_id', $rows->pluck('id'))->orderBy('id')->get()
+        if ($rows->isEmpty()) {
+            return [];
+        }
+        $messages = DB::table('mini_messages')->whereIn('mini_request_id', $rows->pluck('id'))
+            ->orderBy('mini_request_id')->orderBy('id')->get()
             ->groupBy('mini_request_id');
 
         return $rows->map(function ($row) use ($messages) {
@@ -189,6 +193,9 @@ class MiniAppController extends Controller
         $id = config('miniapp.owner_id');
         if (!$id && app()->isLocal() && config('miniapp.local_demo')) {
             $id = User::where('name', 'test')->oldest('id')->value('id');
+            if ($id) {
+                return (int) $id;
+            }
         }
         abort_unless($id && User::whereKey($id)->exists(), 503, 'Кабинет подрядчика пока не подключён.');
         return (int) $id;
@@ -197,7 +204,7 @@ class MiniAppController extends Controller
     private function catalog(int $owner): array
     {
         $items = DB::table('workspace_records')->where('user_id', $owner)->where('kind', 'services')
-            ->orderBy('id')->limit(60)->get();
+            ->orderBy('id')->limit(60)->get(['id', 'payload']);
         if ($items->isNotEmpty()) {
             return $items->map(function ($item) {
                 $data = json_decode($item->payload, true, flags: JSON_THROW_ON_ERROR);

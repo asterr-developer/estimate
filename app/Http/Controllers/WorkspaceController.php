@@ -17,7 +17,12 @@ class WorkspaceController extends Controller
 {
     public function session(Request $request)
     {
-        return response()->json(['user' => $request->user()?->only('id', 'name', 'email'), 'token' => csrf_token()])
+        $data = ['user' => $request->user()?->only('id', 'name', 'email'), 'token' => csrf_token()];
+        if ($request->user() && $request->boolean('workspace')) {
+            $data['workspace'] = $this->workspaceRecords($request);
+        }
+
+        return response()->json($data)
             ->header('Cache-Control', 'private, no-store');
     }
 
@@ -95,6 +100,25 @@ class WorkspaceController extends Controller
         }
 
         return ['message' => 'Пароль обновлён. Теперь можно войти в кабинет.', 'token' => csrf_token()];
+    }
+
+    public function workspace(Request $request)
+    {
+        return response()->json($this->workspaceRecords($request))->header('Cache-Control', 'private, no-store');
+    }
+
+    private function workspaceRecords(Request $request): array
+    {
+        $kinds = ['clients', 'services', 'drafts', 'templates', 'contractors', 'service_sets'];
+        $records = array_fill_keys($kinds, []);
+        $rows = DB::table('workspace_records')->where('user_id', $request->user()->id)
+            ->whereIn('kind', $kinds)->orderByDesc('kind')->orderByDesc('updated_at')->orderByDesc('id')
+            ->get(['id', 'kind', 'version', 'updated_at', 'payload']);
+        foreach ($rows as $row) {
+            $records[$row->kind][] = $this->record($row);
+        }
+
+        return $records;
     }
 
     public function records(Request $request, string $kind)

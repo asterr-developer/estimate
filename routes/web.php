@@ -89,6 +89,7 @@ Route::prefix('api')->controller(WorkspaceController::class)->group(function () 
     Route::post('/session/forgot', 'forgot')->middleware('throttle:5,1');
     Route::post('/session/reset', 'reset')->middleware('throttle:8,1');
     Route::middleware('auth')->where(['kind' => 'drafts|clients|services|templates|contractors|service_sets', 'id' => '[0-9]+'])->group(function () {
+        Route::get('/workspace', 'workspace');
         Route::get('/workspace/{kind}', 'records');
         Route::get('/workspace/{kind}/{id}', 'showRecord');
         Route::post('/workspace/{kind}/{id?}', 'save');

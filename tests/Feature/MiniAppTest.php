@@ -38,6 +38,8 @@ class MiniAppTest extends TestCase
         ])->assertCreated()->json();
         $this->postJson("/api/telegram/inbox/$id/reply", ['comment' => 'Готово', 'proposal_id' => $proposal['id']])->assertOk();
         Bus::assertDispatched(NotifyMiniClient::class);
+        $this->getJson('/api/mini?catalog_only=1', $headers)->assertOk()
+            ->assertJsonPath('requests', [])->assertJsonPath('catalog.0.id', 'audit');
         $this->getJson('/api/mini', $headers)->assertJsonPath('requests.0.share_token', $proposal['token'])
             ->assertJsonPath('requests.0.messages.1.body', "Готово\n\nГотовая смета: https://estimate.example.test/p/".$proposal['token']);
         $this->getJson('/api/proposals/'.$proposal['token'])->assertOk()

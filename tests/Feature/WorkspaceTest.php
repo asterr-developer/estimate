@@ -22,6 +22,8 @@ class WorkspaceTest extends TestCase
         $this->postJson('/api/review', $proposal + ['starts_on' => '2026-12-02', 'ends_on' => '2026-12-01'])
             ->assertUnprocessable()->assertJsonValidationErrors('ends_on');
         $this->postJson('/api/proposals', $proposal)->assertCreated();
+        $this->getJson('/api/workspace')->assertUnauthorized();
+        $this->getJson('/api/session?workspace=1')->assertOk()->assertJsonMissingPath('workspace');
         $this->getJson('/api/workspace/drafts')->assertUnauthorized();
         $this->postJson('/api/session/register', ['name' => 'Анна', 'email' => 'anna@example.test', 'password' => 'workspace-test'])
             ->assertOk()->assertJsonPath('user.name', 'Анна');
@@ -38,7 +40,15 @@ class WorkspaceTest extends TestCase
             ->assertOk()->assertJsonPath('version', 2);
         $this->postJson('/api/workspace/clients/'.$client['id'], ['name' => 'Потерянная правка', 'version' => 1])->assertConflict();
 
+        $workspace = $this->getJson('/api/workspace')->assertOk()->json();
+        $this->getJson('/api/session')->assertOk()->assertJsonMissingPath('workspace');
+        $this->getJson('/api/session?workspace=1')->assertOk()->assertJsonPath('workspace', $workspace);
+        foreach (['clients', 'services', 'drafts', 'templates', 'contractors', 'service_sets'] as $kind) {
+            $this->assertSame($this->getJson('/api/workspace/'.$kind)->assertOk()->json(), $workspace[$kind]);
+        }
+
         $other = User::factory()->create();
+        $this->actingAs($other)->getJson('/api/workspace')->assertJsonPath('drafts', [])->assertJsonPath('clients', []);
         $this->actingAs($other)->getJson('/api/workspace/drafts')->assertExactJson([]);
         $this->deleteJson('/api/workspace/drafts/'.$draft['id'])->assertNotFound();
         $this->getJson('/api/proposals')->assertExactJson([]);

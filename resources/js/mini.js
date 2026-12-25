@@ -1,5 +1,5 @@
 import { typicalServices } from './catalog-selection.js';
-import { computed, createApp, ref } from 'vue';
+import { computed, createApp, ref, shallowRef } from 'vue';
 import { render } from './mini.html?vue-template';
 import './mini.css';
 
@@ -28,12 +28,12 @@ async function api(path = '', data) {
 createApp({
     render,
     setup() {
-        const page = ref('catalog'), catalog = ref([]), requests = ref([]), cart = ref({});
+        const page = ref('catalog'), catalog = shallowRef([]), requests = shallowRef([]), cart = ref({});
         const selected = ref(null), category = ref(''), error = ref(''), pending = ref(false), notice = ref('');
         const orderNote = ref(''), question = ref(''), reply = ref('');
         const request = computed(() => requests.value.find(item => item.id === selected.value));
         const categories = computed(() => [...new Set(catalog.value.map(item => item.category))]);
-        const visible = computed(() => catalog.value.filter(item => !category.value || item.category === category.value));
+        const visible = computed(() => category.value ? catalog.value.filter(item => item.category === category.value) : catalog.value);
         const positions = computed(() => catalog.value.filter(item => cart.value[item.id]).map(item => ({
             ...item, quantity: cart.value[item.id], total: cents(item.price) * cart.value[item.id],
         })));
@@ -123,7 +123,10 @@ createApp({
             });
         }
 
-        act(refresh);
+        act(async () => {
+            catalog.value = (await api('?catalog_only=1')).catalog;
+            if (page.value === 'requests') await refresh();
+        });
         return { page, tab, visible, categories, category, cart, positions, total, requests, request, selected, error, pending,
             notice, orderNote, question, reply, format, cents, change, bundle, ask, submitOrder, submitQuestion, sendReply };
     },
